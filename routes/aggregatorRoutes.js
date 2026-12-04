@@ -240,10 +240,11 @@ async function findVendorByInviteToken(token) {
   const cleanToken = String(token || '').trim();
   if (!cleanToken) return null;
   if (!isDb()) {
-    return mockVendors.find(v => v.inviteToken === cleanToken && !v.inviteTokenRevoked && v.status !== false) || null;
+    return mockVendors.find(v => v.inviteToken === cleanToken && Boolean(v.is_in_house) === true && !v.inviteTokenRevoked && v.status !== false) || null;
   }
   return await Vendor.findOne({
     inviteToken: cleanToken,
+    is_in_house: true,
     inviteTokenRevoked: { $ne: true },
     status: { $ne: false }
   });
@@ -1421,11 +1422,13 @@ router.post('/vendors', protect, requireAdmin, async (req, res) => {
     const cleanGstin = (gstin || '').trim().toUpperCase();
     const cleanPan = (pan || '').trim().toUpperCase();
 
+    const isInHouseBool = parseBooleanInput(is_in_house) === true;
+
     const vendorData = {
       vendorName: vendorName.trim(),
-      is_in_house: parseBooleanInput(is_in_house) === true,
-      inviteToken: generateVendorInviteToken(),
-      inviteTokenCreatedAt: new Date(),
+      is_in_house: isInHouseBool,
+      inviteToken: isInHouseBool ? generateVendorInviteToken() : '',
+      inviteTokenCreatedAt: isInHouseBool ? new Date() : null,
       inviteTokenRevoked: false,
       contactPerson: contactPerson.trim(),
       phone: phone.trim(),
@@ -1532,7 +1535,14 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
       if (pan !== undefined) vendor.pan = pan.trim().toUpperCase();
       if (bankDetails) vendor.bankDetails = bankDetails;
       if (defaultCommissionNotes !== undefined) vendor.defaultCommissionNotes = defaultCommissionNotes.trim();
-      if (is_in_house !== undefined) vendor.is_in_house = parseBooleanInput(is_in_house) === true;
+      if (is_in_house !== undefined) {
+        vendor.is_in_house = parseBooleanInput(is_in_house) === true;
+        if (!vendor.is_in_house) {
+          vendor.inviteToken = '';
+          vendor.inviteTokenCreatedAt = null;
+          vendor.inviteTokenRevoked = false;
+        }
+      }
       if (status !== undefined) vendor.status = Boolean(status);
       vendor.updatedAt = new Date();
 
@@ -1564,7 +1574,14 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
     if (pan !== undefined) vendor.pan = pan.trim().toUpperCase();
     if (bankDetails) vendor.bankDetails = bankDetails;
     if (defaultCommissionNotes !== undefined) vendor.defaultCommissionNotes = defaultCommissionNotes.trim();
-    if (is_in_house !== undefined) vendor.is_in_house = parseBooleanInput(is_in_house) === true;
+    if (is_in_house !== undefined) {
+      vendor.is_in_house = parseBooleanInput(is_in_house) === true;
+      if (!vendor.is_in_house) {
+        vendor.inviteToken = '';
+        vendor.inviteTokenCreatedAt = null;
+        vendor.inviteTokenRevoked = false;
+      }
+    }
     if (status !== undefined) vendor.status = Boolean(status);
 
     await vendor.save();
@@ -1883,6 +1900,12 @@ router.post('/vendors/:id/enrollment-link', protect, async (req, res) => {
     if (!isDb()) {
       const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
       if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+      if (!vendor.is_in_house) {
+        return res.status(403).json({
+          success: false,
+          message: 'Driver enrollment links and QR codes are only available for In-House company vendors (is_in_house = true).'
+        });
+      }
 
       const oldToken = vendor.inviteToken || '';
       const oldRevoked = Boolean(vendor.inviteTokenRevoked);
@@ -1925,6 +1948,12 @@ router.post('/vendors/:id/enrollment-link', protect, async (req, res) => {
 
     const vendor = await Vendor.findById(req.params.id);
     if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+    if (!vendor.is_in_house) {
+      return res.status(403).json({
+        success: false,
+        message: 'Driver enrollment links and QR codes are only available for In-House company vendors (is_in_house = true).'
+      });
+    }
 
     const oldToken = vendor.inviteToken || '';
     const oldRevoked = Boolean(vendor.inviteTokenRevoked);
@@ -1974,6 +2003,12 @@ router.delete('/vendors/:id/enrollment-link', protect, async (req, res) => {
     if (!isDb()) {
       const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
       if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+      if (!vendor.is_in_house) {
+        return res.status(403).json({
+          success: false,
+          message: 'Driver enrollment links and QR codes are only available for In-House company vendors (is_in_house = true).'
+        });
+      }
 
       const hadToken = Boolean(vendor.inviteToken);
       vendor.inviteToken = '';
@@ -1999,6 +2034,12 @@ router.delete('/vendors/:id/enrollment-link', protect, async (req, res) => {
 
     const vendor = await Vendor.findById(req.params.id);
     if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+    if (!vendor.is_in_house) {
+      return res.status(403).json({
+        success: false,
+        message: 'Driver enrollment links and QR codes are only available for In-House company vendors (is_in_house = true).'
+      });
+    }
 
     const hadToken = Boolean(vendor.inviteToken);
     vendor.inviteToken = '';

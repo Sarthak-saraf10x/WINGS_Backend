@@ -74,17 +74,32 @@ async function runTests() {
     assert(onlyInHouseRes.data.data.some(v => v._id === inHouseVendor._id));
     console.log('✔ Test 2: Vendor is_in_house flag creation, toggling & filtering verified.');
 
-    // 3. Per-Vendor Enrollment Link & QR Code (Dispatcher & Admin)
-    const genExtLink = await axios.post(`${API}/aggregator/vendors/${extVendor._id}/enrollment-link`, { regenerate: false }, dispHeaders);
-    const genInHouseLink = await axios.post(`${API}/aggregator/vendors/${inHouseVendor._id}/enrollment-link`, { regenerate: false }, dispHeaders);
-    assert(genExtLink.data.data.inviteToken && genInHouseLink.data.data.inviteToken);
-    assert.notStrictEqual(genExtLink.data.data.inviteToken, genInHouseLink.data.data.inviteToken, 'Each vendor must have a distinct token');
+    // 3. In-House Only Enrollment Link & QR Code (External blocked with 403)
+    assert.strictEqual(extVendor.inviteToken || '', '', 'External vendor must not auto-generate inviteToken');
+    let extLinkBlocked = false;
+    try {
+      await axios.post(`${API}/aggregator/vendors/${extVendor._id}/enrollment-link`, { regenerate: false }, dispHeaders);
+    } catch (e) {
+      if (e.response && e.response.status === 403) extLinkBlocked = true;
+    }
+    assert(extLinkBlocked, 'External vendor must be blocked from generating enrollment link/QR (403)');
 
-    // Regenerate link invalidates old token
-    const oldToken = genExtLink.data.data.inviteToken;
-    const regenExtLink = await axios.post(`${API}/aggregator/vendors/${extVendor._id}/enrollment-link`, { regenerate: true }, dispHeaders);
-    const activeExtToken = regenExtLink.data.data.inviteToken;
-    assert.notStrictEqual(activeExtToken, oldToken);
+    let extRevokeBlocked = false;
+    try {
+      await axios.delete(`${API}/aggregator/vendors/${extVendor._id}/enrollment-link`, dispHeaders);
+    } catch (e) {
+      if (e.response && e.response.status === 403) extRevokeBlocked = true;
+    }
+    assert(extRevokeBlocked, 'External vendor must be blocked from revoking enrollment link/QR (403)');
+
+    const genInHouseLink = await axios.post(`${API}/aggregator/vendors/${inHouseVendor._id}/enrollment-link`, { regenerate: false }, dispHeaders);
+    assert(genInHouseLink.data.data.inviteToken);
+
+    // Regenerate link on in-house vendor invalidates old token
+    const oldToken = genInHouseLink.data.data.inviteToken;
+    const regenInHouseLink = await axios.post(`${API}/aggregator/vendors/${inHouseVendor._id}/enrollment-link`, { regenerate: true }, dispHeaders);
+    const activeInHouseToken = regenInHouseLink.data.data.inviteToken;
+    assert.notStrictEqual(activeInHouseToken, oldToken);
 
     let oldTokenBlocked = false;
     try {
@@ -95,23 +110,23 @@ async function runTests() {
     assert(oldTokenBlocked, 'Regenerated old token must return 404');
 
     // QR Code SVG offline generation & public HTML route serving
-    const enrollUrl = `${baseUrl}/join-driver?token=${activeExtToken}`;
+    const enrollUrl = `${baseUrl}/join-driver?token=${activeInHouseToken}`;
     const qrSvg = WingsQR.renderSvg(enrollUrl, 200);
     assert(qrSvg.includes('<svg') && qrSvg.includes('<path'), 'WingsQR must render valid SVG QR code');
-    const htmlPageRes = await axios.get(`${baseUrl}/drivers/enroll/${activeExtToken}`);
+    const htmlPageRes = await axios.get(`${baseUrl}/drivers/enroll/${activeInHouseToken}`);
     assert.strictEqual(htmlPageRes.status, 200);
-    assert(htmlPageRes.data.includes('driverEnrollForm') && htmlPageRes.data.includes('मराठी') && htmlPageRes.data.includes('हिंदी'));
-    console.log('✔ Test 3: Per-vendor enrollment links, regeneration, QR SVG & multilingual HTML routes verified.');
+    assert(htmlPageRes.data.includes('driverEnrollForm') && htmlPageRes.data.includes('मराठी') && htmlPageRes.data.includes('हिंदी') && htmlPageRes.data.includes('Logo.webp'));
+    console.log('✔ Test 3: In-house-only enrollment links, external 403 block, regeneration, QR SVG & multilingual HTML routes verified.');
 
     // 4. Public Driver Self-Enrollment Form (No Auth)
-    const vendorLookupRes = await axios.get(`${API}/aggregator/public/driver-enroll/${activeExtToken}`);
-    assert.strictEqual(vendorLookupRes.data.data.vendorId, extVendor._id);
-    assert.strictEqual(vendorLookupRes.data.data.vendorName, 'Ma Ambe Travels');
+    const vendorLookupRes = await axios.get(`${API}/aggregator/public/driver-enroll/${activeInHouseToken}`);
+    assert.strictEqual(vendorLookupRes.data.data.vendorId, inHouseVendor._id);
+    assert.strictEqual(vendorLookupRes.data.data.vendorName, 'Wings Travels Test In-House');
 
     // Validation check: invalid phone rejected
     let invalidPhoneRejected = false;
     try {
-      await axios.post(`${API}/aggregator/public/driver-enroll/${activeExtToken}`, {
+      await axios.post(`${API}/aggregator/public/driver-enroll/${activeInHouseToken}`, {
         fullName: 'Bad Phone Driver',
         phone: '123',
         address: 'Pune Station Road, Pune',
@@ -126,7 +141,7 @@ async function runTests() {
     assert(invalidPhoneRejected, 'Invalid phone must be rejected with 400');
 
     // Valid self-enrollment submission #1 (to be verified)
-    const enroll1Res = await axios.post(`${API}/aggregator/public/driver-enroll/${activeExtToken}`, {
+    const enroll1Res = await axios.post(`${API}/aggregator/public/driver-enroll/${activeInHouseToken}`, {
       fullName: 'Ajay Shinde',
       email: 'ajay.shinde@example.com',
       phone: '9876501234',
@@ -139,13 +154,13 @@ async function runTests() {
     });
     assert.strictEqual(enroll1Res.status, 201);
     assert.strictEqual(enroll1Res.data.data.approvalStatus, 'PENDING_VERIFICATION');
-    assert.strictEqual(enroll1Res.data.data.vendorId, extVendor._id);
+    assert.strictEqual(enroll1Res.data.data.vendorId, inHouseVendor._id);
     const pendingDriver1Id = enroll1Res.data.data.driverId;
 
     // Duplicate phone blocked
     let dupBlocked = false;
     try {
-      await axios.post(`${API}/aggregator/public/driver-enroll/${activeExtToken}`, {
+      await axios.post(`${API}/aggregator/public/driver-enroll/${activeInHouseToken}`, {
         fullName: 'Ajay Shinde Dup',
         phone: '9876501234',
         address: 'Kothrud, Pune',
@@ -160,7 +175,7 @@ async function runTests() {
     assert(dupBlocked, 'Duplicate phone under same vendor must return 409');
 
     // Valid self-enrollment submission #2 under in-house vendor (to be rejected)
-    const enroll2Res = await axios.post(`${API}/aggregator/public/driver-enroll/${genInHouseLink.data.data.inviteToken}`, {
+    const enroll2Res = await axios.post(`${API}/aggregator/public/driver-enroll/${activeInHouseToken}`, {
       fullName: 'Vijay Mane',
       phone: '9876509999',
       address: 'Hadapsar, Pune 411028',
@@ -176,7 +191,7 @@ async function runTests() {
 
     // 5. Pending Driver Approvals Queue & Booking Guard before Verification
     const queueRes = await axios.get(`${API}/aggregator/drivers?approvalStatus=PENDING_VERIFICATION`, dispHeaders);
-    assert(queueRes.data.data.some(d => String(d._id) === String(pendingDriver1Id) && d.vendorName === 'Ma Ambe Travels'));
+    assert(queueRes.data.data.some(d => String(d._id) === String(pendingDriver1Id) && d.vendorName === 'Wings Travels Test In-House'));
     assert(queueRes.data.data.some(d => String(d._id) === String(pendingDriver2Id) && d.vendorName === 'Wings Travels Test In-House'));
 
     // Try assigning Pending driver to a booking -> MUST BE BLOCKED
@@ -190,8 +205,8 @@ async function runTests() {
         guestName: 'Test Guest',
         vehicleType: 'Sedan A/C',
         packageType: '8 Hrs / 80 Km',
-        vendorId: extVendor._id,
-        vendorName: extVendor.vendorName,
+        vendorId: inHouseVendor._id,
+        vendorName: inHouseVendor.vendorName,
         vehicleNumber: 'MH12ZZ1111',
         driverName: 'Ajay Shinde',
         driverPhone: '9876501234'
@@ -206,7 +221,7 @@ async function runTests() {
 
     // 6. Dispatcher Completes Details & Verifies Driver (with Expiring License to test Expiry Tracking!)
     const soonExpiry = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]; // 3 days -> Amber alert
-    const verifyRes = await axios.post(`${API}/aggregator/vendors/${extVendor._id}/drivers/${pendingDriver1Id}/verify`, {
+    const verifyRes = await axios.post(`${API}/aggregator/vendors/${inHouseVendor._id}/drivers/${pendingDriver1Id}/verify`, {
       licenseNumber: 'MH1220260001122',
       licenseExpiryDate: soonExpiry,
       policeVerificationStatus: 'COMPLETED',
@@ -222,9 +237,38 @@ async function runTests() {
     assert.strictEqual(verifyRes.data.data.licenseAlert.level, 'amber');
 
     // Now verified driver CAN be assigned to booking, and expiry warning triggers!
-    const bkExtRes = await axios.post(`${API}/aggregator/bookings`, {
+    const bkInHouseVerifiedRes = await axios.post(`${API}/aggregator/bookings`, {
       travelDate: '2026-12-10',
       repHours: '09',
+      repMinutes: '00',
+      clientName: 'Infosys BPM Pune',
+      guestName: 'In-House Verified Driver Guest',
+      vehicleType: 'Sedan A/C',
+      packageType: '8 Hrs / 80 Km',
+      vendorId: inHouseVendor._id,
+      vendorName: inHouseVendor.vendorName,
+      vendorFixRate: 2000,
+      vehicleNumber: 'MH12WT9999',
+      driverName: 'Ajay Shinde',
+      driverPhone: '9876501234',
+      driverAccepted: true
+    }, dispHeaders);
+    assert.strictEqual(bkInHouseVerifiedRes.status, 201);
+    assert.strictEqual(bkInHouseVerifiedRes.data.data.status, 'DR_DUTY_ACCPT');
+    assert(bkInHouseVerifiedRes.data.warnings.some(w => w.includes('Driving License expires in')), 'Verified driver expiry warning must trigger on booking');
+
+    // External vendor booking for payout calculation check
+    await axios.post(`${API}/aggregator/vendors/${extVendor._id}/drivers`, {
+      driverName: 'External Driver One',
+      phone: '9876505555',
+      licenseNumber: 'MH1220260005555',
+      licenseExpiryDate: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+      badgeStatus: 'VERIFIED'
+    }, adminHeaders);
+
+    const bkExtRes = await axios.post(`${API}/aggregator/bookings`, {
+      travelDate: '2026-12-10',
+      repHours: '10',
       repMinutes: '00',
       clientName: 'Infosys BPM Pune',
       guestName: 'External Vendor Guest',
@@ -236,12 +280,11 @@ async function runTests() {
       cashToVendor: 300,
       vendorPenalty: 100,
       vehicleNumber: 'MH12ZZ1111',
-      driverName: 'Ajay Shinde',
-      driverPhone: '9876501234',
+      driverName: 'External Driver One',
+      driverPhone: '9876505555',
       driverAccepted: true
     }, dispHeaders);
     assert.strictEqual(bkExtRes.status, 201);
-    assert(bkExtRes.data.warnings.some(w => w.includes('Driving License expires in')), 'Verified driver expiry warning must trigger on booking');
 
     // Reject flow for pendingDriver2
     let rejectNoReasonBlocked = false;
@@ -260,35 +303,6 @@ async function runTests() {
     console.log('✔ Test 6: Dispatcher verification, rejection, booking assignment & expiry alert verified.');
 
     // 7. In-House Vendor Dispatch Parity + Payout Exclusion Report
-    // Add verified driver to in-house vendor and assign to a booking
-    await axios.post(`${API}/aggregator/vendors/${inHouseVendor._id}/drivers`, {
-      driverName: 'InHouse Driver One',
-      phone: '9876505555',
-      licenseNumber: 'MH1220260005555',
-      licenseExpiryDate: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
-      badgeStatus: 'VERIFIED'
-    }, adminHeaders);
-
-    const bkInHouseRes = await axios.post(`${API}/aggregator/bookings`, {
-      travelDate: '2026-12-10',
-      repHours: '10',
-      repMinutes: '00',
-      clientName: 'Infosys BPM Pune',
-      guestName: 'In-House Guest',
-      vehicleType: 'Sedan A/C',
-      packageType: '8 Hrs / 80 Km',
-      vendorId: inHouseVendor._id,
-      vendorName: inHouseVendor.vendorName,
-      vendorFixRate: 2000,
-      vehicleNumber: 'MH12WT9999',
-      driverName: 'InHouse Driver One',
-      driverPhone: '9876505555',
-      driverAccepted: true
-    }, dispHeaders);
-    assert.strictEqual(bkInHouseRes.status, 201);
-    assert.strictEqual(bkInHouseRes.data.data.status, 'DR_DUTY_ACCPT');
-
-    // Check Vendor Payouts Report excludes in_house = true from external payouts!
     const payoutExtOnly = await axios.get(`${API}/aggregator/vendor-payouts?fromDate=2026-12-09&toDate=2026-12-11`, adminHeaders);
     assert.strictEqual(payoutExtOnly.data.data.summary.externalTripCount, 1);
     assert.strictEqual(payoutExtOnly.data.data.summary.externalNetPayable, 2100); // 2500 - 100 - 300
@@ -298,11 +312,11 @@ async function runTests() {
     assert(payoutExtOnly.data.data.externalVendors.every(v => v.is_in_house === false));
     console.log('✔ Test 7: In-house dispatch parity & external vendor payout exclusion report verified.');
 
-    // 8. Revoke enrollment link & verify 404 + Audit Trail verification
-    await axios.delete(`${API}/aggregator/vendors/${extVendor._id}/enrollment-link`, dispHeaders);
+    // 8. Revoke enrollment link on in-house vendor & verify 404 + Audit Trail verification
+    await axios.delete(`${API}/aggregator/vendors/${inHouseVendor._id}/enrollment-link`, dispHeaders);
     let revokedBlocked = false;
     try {
-      await axios.get(`${API}/aggregator/public/driver-enroll/${activeExtToken}`);
+      await axios.get(`${API}/aggregator/public/driver-enroll/${activeInHouseToken}`);
     } catch (e) {
       if (e.response && e.response.status === 404) revokedBlocked = true;
     }
@@ -319,13 +333,18 @@ async function runTests() {
     assert.strictEqual(verifyAudit.details.newValues.approvalStatus, 'VERIFIED');
     console.log('✔ Test 8: Link revocation & comprehensive audit trail (who, when, action, old/new values) verified.');
 
-    // 9. Verify UI files contain required elements
+    // 9. Verify UI files contain required elements & updated layout
     const adminHtml = fs.readFileSync(path.resolve(__dirname, '../../WingsUI/aggregator-admin.html'), 'utf8');
     assert(adminHtml.includes('id="vIsInHouse"'), 'Vendor modal must include is_in_house toggle');
     assert(adminHtml.includes('data-tab="drivers"'), 'Sidebar must include Drivers & Approvals tab');
+    assert(!adminHtml.includes('id="driverOnboardingCard"'), 'Per-Vendor Enrollment Link & QR section must be removed from Drivers & Approvals');
+    assert(adminHtml.includes('buildDriverWhatsAppStatusUrl'), 'Drivers & Approvals must include status-based WhatsApp messaging');
+    assert(adminHtml.includes('APPROVED & VERIFIED'), 'WhatsApp helper must include approval message');
+    assert(adminHtml.includes('${isInHouse ?'), 'Vendor table QR button must only render for in-house vendors');
     assert(adminHtml.includes('id="btnVerifyConfirmDriver"'), 'Driver modal must include Verify & Confirm Driver button');
     assert(adminHtml.includes('id="btnRejectDriver"'), 'Driver modal must include Reject button');
     assert(adminHtml.includes('qr-generator.js'), 'Admin HTML must load offline QR generator');
+    console.log('✔ Test 9: UI structure (in-house-only QR, cleaned Drivers & Approvals, WhatsApp status messages) verified.');
 
     console.log('\n🎉 ALL IN-HOUSE VENDOR & DRIVER SELF-ENROLLMENT TESTS PASSED 100%!\n');
     server.close();
