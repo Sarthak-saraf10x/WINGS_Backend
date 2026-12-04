@@ -1,4 +1,4 @@
-const mongoose = require('mongoose');
+  const mongoose = require('mongoose');
 
 const ExtraGuestSchema = new mongoose.Schema({
   srNo: { type: Number, default: 1 },

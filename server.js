@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const path = require('path');
 const connectDB = async () => {
   const db = require('./config/db');
   await db();
@@ -53,6 +54,16 @@ app.use('/api/aggregator', aggregatorRoutes);
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date() });
 });
+
+// Public driver self-enrollment routes (supports /join-driver?token=... and /drivers/enroll/:token)
+const wingsUiDir = path.resolve(__dirname, '../WingsUI');
+app.get('/join-driver', (req, res) => {
+  res.sendFile(path.join(wingsUiDir, 'join-driver.html'));
+});
+app.get('/drivers/enroll/:token', (req, res) => {
+  res.sendFile(path.join(wingsUiDir, 'join-driver.html'));
+});
+app.use(express.static(wingsUiDir));
 
 // Root route
 app.get('/', (req, res) => {

@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 
 const BrokerProfile = require('../models/BrokerProfile');
 const Admin = require('../models/Admin');
@@ -81,6 +82,209 @@ const getExpiryStatus = (dateStr) => {
   }
   return { level: 'green', text: 'Valid', days: diffDays };
 };
+
+function generateVendorInviteToken() {
+  return 'vnd_' + crypto.randomBytes(12).toString('hex');
+}
+
+function parseBooleanInput(val) {
+  if (typeof val === 'boolean') return val;
+  if (val === 1 || val === '1') return true;
+  if (val === 0 || val === '0') return false;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (s === 'true' || s === 'yes') return true;
+    if (s === 'false' || s === 'no') return false;
+  }
+  return null;
+}
+
+function normalizePhoneDigits(phone) {
+  return String(phone || '').replace(/\D/g, '');
+}
+
+function isValidPhone(phone) {
+  const raw = String(phone || '').trim();
+  const digits = normalizePhoneDigits(raw);
+  if (digits.length < 10 || digits.length > 15) return false;
+  if (digits.length === 10) return /^[6-9]\d{9}$/.test(digits);
+  if (digits.length === 12 && digits.startsWith('91')) return /^91[6-9]\d{9}$/.test(digits);
+  return true;
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+}
+
+function normalizeComparableValue(val) {
+  if (val === undefined || val === null) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val.toISOString().split('T')[0];
+  return val;
+}
+
+function diffFields(beforeObj, afterObj, fields) {
+  const oldValues = {};
+  const newValues = {};
+  fields.forEach((f) => {
+    const prev = normalizeComparableValue(beforeObj[f]);
+    const next = normalizeComparableValue(afterObj[f]);
+    if (JSON.stringify(prev) !== JSON.stringify(next)) {
+      oldValues[f] = prev;
+      newValues[f] = next;
+    }
+  });
+  return { oldValues, newValues };
+}
+
+function snapshotDriver(drv) {
+  if (!drv) return {};
+  return {
+    driverName: drv.driverName || '',
+    phone: drv.phone || '',
+    email: drv.email || '',
+    address: drv.address || '',
+    hasTrLicense: drv.hasTrLicense ?? null,
+    licenseNumber: drv.licenseNumber || '',
+    licenseExpiryDate: drv.licenseExpiryDate || null,
+    hasPoliceVerification: drv.hasPoliceVerification ?? null,
+    policeVerificationStatus: drv.policeVerificationStatus || 'NOT_PROVIDED',
+    policeVerificationRef: drv.policeVerificationRef || '',
+    policeVerificationDate: drv.policeVerificationDate || null,
+    hasAadhaarCard: drv.hasAadhaarCard ?? null,
+    aadhaarNumber: drv.aadhaarNumber || '',
+    hasPanCard: drv.hasPanCard ?? null,
+    panNumber: drv.panNumber || '',
+    badgeStatus: drv.badgeStatus || 'NOT_PROVIDED',
+    approvalStatus: drv.approvalStatus || 'VERIFIED',
+    verificationNotes: drv.verificationNotes || '',
+    rejectionReason: drv.rejectionReason || '',
+    status: Boolean(drv.status)
+  };
+}
+
+function applyDriverUpdates(driver, body = {}) {
+  if (body.driverName !== undefined && String(body.driverName).trim()) {
+    driver.driverName = String(body.driverName).trim();
+  }
+  if (body.phone !== undefined && String(body.phone).trim()) {
+    driver.phone = String(body.phone).trim();
+  }
+  if (body.email !== undefined) {
+    driver.email = String(body.email || '').trim().toLowerCase();
+  }
+  if (body.address !== undefined) {
+    driver.address = String(body.address || '').trim();
+  }
+  if (body.hasTrLicense !== undefined) {
+    const parsed = parseBooleanInput(body.hasTrLicense);
+    if (parsed !== null) driver.hasTrLicense = parsed;
+  }
+  if (body.licenseNumber !== undefined) {
+    driver.licenseNumber = String(body.licenseNumber || '').trim().toUpperCase();
+  }
+  if (body.licenseExpiryDate !== undefined) {
+    driver.licenseExpiryDate = body.licenseExpiryDate ? new Date(body.licenseExpiryDate) : null;
+  }
+  if (body.hasPoliceVerification !== undefined) {
+    const parsed = parseBooleanInput(body.hasPoliceVerification);
+    if (parsed !== null) driver.hasPoliceVerification = parsed;
+  }
+  if (body.policeVerificationStatus !== undefined) {
+    const pvStatus = String(body.policeVerificationStatus || '').toUpperCase();
+    if (['COMPLETED', 'IN_PROCESS', 'PENDING', 'NOT_PROVIDED'].includes(pvStatus)) {
+      driver.policeVerificationStatus = pvStatus;
+      if (pvStatus === 'COMPLETED') driver.badgeStatus = 'VERIFIED';
+      else if (pvStatus === 'IN_PROCESS' || pvStatus === 'PENDING') driver.badgeStatus = 'PENDING';
+      else driver.badgeStatus = 'NOT_PROVIDED';
+    }
+  }
+  if (body.badgeStatus !== undefined && body.policeVerificationStatus === undefined) {
+    const bs = String(body.badgeStatus || '').toUpperCase();
+    if (['VERIFIED', 'PENDING', 'NOT_PROVIDED'].includes(bs)) {
+      driver.badgeStatus = bs;
+      if (bs === 'VERIFIED') driver.policeVerificationStatus = 'COMPLETED';
+      else if (bs === 'PENDING' && driver.policeVerificationStatus === 'NOT_PROVIDED') {
+        driver.policeVerificationStatus = 'PENDING';
+      }
+    }
+  }
+  if (body.policeVerificationRef !== undefined) {
+    driver.policeVerificationRef = String(body.policeVerificationRef || '').trim();
+  }
+  if (body.policeVerificationDate !== undefined) {
+    driver.policeVerificationDate = body.policeVerificationDate ? new Date(body.policeVerificationDate) : null;
+  }
+  if (body.hasAadhaarCard !== undefined) {
+    const parsed = parseBooleanInput(body.hasAadhaarCard);
+    if (parsed !== null) driver.hasAadhaarCard = parsed;
+  }
+  if (body.aadhaarNumber !== undefined) {
+    driver.aadhaarNumber = String(body.aadhaarNumber || '').trim();
+  }
+  if (body.hasPanCard !== undefined) {
+    const parsed = parseBooleanInput(body.hasPanCard);
+    if (parsed !== null) driver.hasPanCard = parsed;
+  }
+  if (body.panNumber !== undefined) {
+    driver.panNumber = String(body.panNumber || '').trim().toUpperCase();
+  }
+  if (body.verificationNotes !== undefined) {
+    driver.verificationNotes = String(body.verificationNotes || '').trim();
+  }
+  if (body.status !== undefined) {
+    driver.status = Boolean(body.status);
+  }
+}
+
+async function findVendorByInviteToken(token) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) return null;
+  if (!isDb()) {
+    return mockVendors.find(v => v.inviteToken === cleanToken && !v.inviteTokenRevoked && v.status !== false) || null;
+  }
+  return await Vendor.findOne({
+    inviteToken: cleanToken,
+    inviteTokenRevoked: { $ne: true },
+    status: { $ne: false }
+  });
+}
+
+async function validateDriverAssignable(booking) {
+  if (!booking || !booking.driverName) return null;
+  const drvNameLower = String(booking.driverName || '').trim().toLowerCase();
+  const drvPhoneDigits = normalizePhoneDigits(booking.driverPhone || '');
+  if (!drvNameLower && !drvPhoneDigits) return null;
+
+  let vendor = null;
+  if (booking.vendorId || booking.vendorName) {
+    if (!isDb()) {
+      vendor = mockVendors.find(v => String(v._id) === String(booking.vendorId) || v.vendorName === booking.vendorName);
+    } else {
+      vendor = await findVendorDoc(booking.vendorId, booking.vendorName);
+    }
+  }
+  if (!vendor || !Array.isArray(vendor.drivers)) return null;
+
+  const matchedDriver = vendor.drivers.find(d => {
+    const nameMatch = drvNameLower && String(d.driverName || '').trim().toLowerCase() === drvNameLower;
+    const dDigits = normalizePhoneDigits(d.phone || '');
+    const phoneMatch = drvPhoneDigits && dDigits && dDigits.slice(-10) === drvPhoneDigits.slice(-10);
+    return nameMatch || phoneMatch;
+  });
+
+  if (!matchedDriver) return null;
+  const approvalStatus = matchedDriver.approvalStatus || 'VERIFIED';
+  if (approvalStatus === 'PENDING_VERIFICATION') {
+    return `Driver "${matchedDriver.driverName}" is currently Pending Verification and cannot be assigned to a booking until confirmed by operations staff.`;
+  }
+  if (approvalStatus === 'REJECTED') {
+    return `Driver "${matchedDriver.driverName}" was Rejected and cannot be assigned to a booking.`;
+  }
+  if (matchedDriver.status === false) {
+    return `Driver "${matchedDriver.driverName}" is currently inactive and cannot be assigned to a booking.`;
+  }
+  return null;
+}
 
 // Auto-derive booking status from field completeness and progress
 function computeBookingStatus(b) {
@@ -1061,7 +1265,7 @@ router.delete('/companies/:id/rate-cards/:rateCardId', protect, requireAdmin, as
 
 router.get('/vendors', protect, async (req, res) => {
   try {
-    const { search, status } = req.query;
+    const { search, status, is_in_house } = req.query;
 
     let list = [];
     if (!isDb()) {
@@ -1069,6 +1273,10 @@ router.get('/vendors', protect, async (req, res) => {
       if (status !== undefined && status !== '') {
         const boolStatus = status === 'true';
         list = list.filter(v => v.status === boolStatus);
+      }
+      if (is_in_house !== undefined && is_in_house !== '') {
+        const boolInHouse = is_in_house === 'true';
+        list = list.filter(v => Boolean(v.is_in_house) === boolInHouse);
       }
       if (search) {
         const s = search.toLowerCase();
@@ -1081,6 +1289,7 @@ router.get('/vendors', protect, async (req, res) => {
     } else {
       let query = {};
       if (status !== undefined && status !== '') query.status = status === 'true';
+      if (is_in_house !== undefined && is_in_house !== '') query.is_in_house = is_in_house === 'true';
       if (search) {
         query.$or = [
           { vendorName: { $regex: search, $options: 'i' } },
@@ -1097,6 +1306,8 @@ router.get('/vendors', protect, async (req, res) => {
       let alertCount = 0;
       let expiredCount = 0;
       let expiringSoonCount = 0;
+      let pendingDriverCount = 0;
+      let verifiedDriverCount = 0;
 
       (v.vehicles || []).forEach(veh => {
         ['insuranceExpiryDate', 'fitnessExpiryDate', 'permitExpiryDate'].forEach(field => {
@@ -1109,6 +1320,9 @@ router.get('/vendors', protect, async (req, res) => {
       });
 
       (v.drivers || []).forEach(drv => {
+        const appStatus = drv.approvalStatus || 'VERIFIED';
+        if (appStatus === 'PENDING_VERIFICATION') pendingDriverCount++;
+        if (appStatus === 'VERIFIED' && drv.status !== false) verifiedDriverCount++;
         const exp = getExpiryStatus(drv.licenseExpiryDate);
         if (exp) {
           if (exp.level === 'red') { alertCount++; expiredCount++; }
@@ -1118,9 +1332,14 @@ router.get('/vendors', protect, async (req, res) => {
 
       return {
         ...v,
+        is_in_house: Boolean(v.is_in_house),
+        inviteToken: v.inviteToken || '',
+        inviteTokenRevoked: Boolean(v.inviteTokenRevoked),
         summary: {
           vehicleCount: (v.vehicles || []).length,
           driverCount: (v.drivers || []).length,
+          verifiedDriverCount,
+          pendingDriverCount,
           alertCount,
           expiredCount,
           expiringSoonCount
@@ -1148,6 +1367,10 @@ router.get('/vendors/:id', protect, async (req, res) => {
       doc = vendor.toObject();
     }
 
+    doc.is_in_house = Boolean(doc.is_in_house);
+    doc.inviteToken = doc.inviteToken || '';
+    doc.inviteTokenRevoked = Boolean(doc.inviteTokenRevoked);
+
     // Attach computed expiry alert badges
     doc.vehicles = (doc.vehicles || []).map(v => ({
       ...v,
@@ -1159,6 +1382,7 @@ router.get('/vendors/:id', protect, async (req, res) => {
 
     doc.drivers = (doc.drivers || []).map(d => ({
       ...d,
+      approvalStatus: d.approvalStatus || 'VERIFIED',
       licenseAlert: getExpiryStatus(d.licenseExpiryDate)
     }));
 
@@ -1181,6 +1405,7 @@ router.post('/vendors', protect, requireAdmin, async (req, res) => {
       pan,
       bankDetails,
       defaultCommissionNotes,
+      is_in_house,
       status,
       vehicles,
       drivers
@@ -1198,6 +1423,10 @@ router.post('/vendors', protect, requireAdmin, async (req, res) => {
 
     const vendorData = {
       vendorName: vendorName.trim(),
+      is_in_house: parseBooleanInput(is_in_house) === true,
+      inviteToken: generateVendorInviteToken(),
+      inviteTokenCreatedAt: new Date(),
+      inviteTokenRevoked: false,
       contactPerson: contactPerson.trim(),
       phone: phone.trim(),
       email: (email || '').trim().toLowerCase(),
@@ -1225,7 +1454,13 @@ router.post('/vendors', protect, requireAdmin, async (req, res) => {
         entityType: 'VENDOR',
         entityId: newV._id,
         entityName: newV.vendorName,
-        details: { contactPerson: newV.contactPerson, phone: newV.phone, vehiclesCount: newV.vehicles.length, driversCount: newV.drivers.length }
+        details: {
+          contactPerson: newV.contactPerson,
+          phone: newV.phone,
+          is_in_house: newV.is_in_house,
+          vehiclesCount: newV.vehicles.length,
+          driversCount: newV.drivers.length
+        }
       });
 
       return res.status(201).json({
@@ -1247,6 +1482,7 @@ router.post('/vendors', protect, requireAdmin, async (req, res) => {
       details: {
         contactPerson: newVendor.contactPerson,
         phone: newVendor.phone,
+        is_in_house: newVendor.is_in_house,
         vehiclesCount: newVendor.vehicles.length,
         driversCount: newVendor.drivers.length
       }
@@ -1275,12 +1511,17 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
       pan,
       bankDetails,
       defaultCommissionNotes,
+      is_in_house,
       status
     } = req.body;
+
+    const trackedFields = ['vendorName', 'contactPerson', 'phone', 'email', 'address', 'gstin', 'pan', 'defaultCommissionNotes', 'is_in_house', 'status'];
 
     if (!isDb()) {
       const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
       if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+      const beforeSnap = { ...vendor, is_in_house: Boolean(vendor.is_in_house) };
 
       if (vendorName) vendor.vendorName = vendorName.trim();
       if (contactPerson) vendor.contactPerson = contactPerson.trim();
@@ -1291,8 +1532,11 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
       if (pan !== undefined) vendor.pan = pan.trim().toUpperCase();
       if (bankDetails) vendor.bankDetails = bankDetails;
       if (defaultCommissionNotes !== undefined) vendor.defaultCommissionNotes = defaultCommissionNotes.trim();
+      if (is_in_house !== undefined) vendor.is_in_house = parseBooleanInput(is_in_house) === true;
       if (status !== undefined) vendor.status = Boolean(status);
       vendor.updatedAt = new Date();
+
+      const { oldValues, newValues } = diffFields(beforeSnap, vendor, trackedFields);
 
       await logAudit({
         req,
@@ -1300,7 +1544,7 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
         entityType: 'VENDOR',
         entityId: vendor._id,
         entityName: vendor.vendorName,
-        details: { contactPerson: vendor.contactPerson, phone: vendor.phone, status: vendor.status }
+        details: { contactPerson: vendor.contactPerson, phone: vendor.phone, is_in_house: vendor.is_in_house, status: vendor.status, oldValues, newValues }
       });
 
       return res.json({ success: true, message: 'Vendor updated successfully', data: vendor });
@@ -1308,6 +1552,8 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
 
     const vendor = await Vendor.findById(req.params.id);
     if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+    const beforeSnap = { ...vendor.toObject(), is_in_house: Boolean(vendor.is_in_house) };
 
     if (vendorName) vendor.vendorName = vendorName.trim();
     if (contactPerson) vendor.contactPerson = contactPerson.trim();
@@ -1318,9 +1564,11 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
     if (pan !== undefined) vendor.pan = pan.trim().toUpperCase();
     if (bankDetails) vendor.bankDetails = bankDetails;
     if (defaultCommissionNotes !== undefined) vendor.defaultCommissionNotes = defaultCommissionNotes.trim();
+    if (is_in_house !== undefined) vendor.is_in_house = parseBooleanInput(is_in_house) === true;
     if (status !== undefined) vendor.status = Boolean(status);
 
     await vendor.save();
+    const { oldValues, newValues } = diffFields(beforeSnap, vendor.toObject(), trackedFields);
 
     await logAudit({
       req,
@@ -1328,7 +1576,7 @@ router.put('/vendors/:id', protect, requireAdmin, async (req, res) => {
       entityType: 'VENDOR',
       entityId: vendor._id,
       entityName: vendor.vendorName,
-      details: { contactPerson: vendor.contactPerson, phone: vendor.phone, status: vendor.status }
+      details: { contactPerson: vendor.contactPerson, phone: vendor.phone, is_in_house: vendor.is_in_house, status: vendor.status, oldValues, newValues }
     });
 
     res.json({ success: true, message: 'Vendor updated successfully', data: vendor });
@@ -1626,6 +1874,408 @@ router.delete('/vendors/:id/vehicles/:vehicleId', protect, requireAdmin, async (
   }
 });
 
+// --- Per-Vendor Driver Enrollment Link Management (Admin & Dispatcher) ---
+
+router.post('/vendors/:id/enrollment-link', protect, async (req, res) => {
+  try {
+    const regenerate = Boolean(req.body && req.body.regenerate);
+
+    if (!isDb()) {
+      const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
+      if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+      const oldToken = vendor.inviteToken || '';
+      const oldRevoked = Boolean(vendor.inviteTokenRevoked);
+
+      if (!vendor.inviteToken || vendor.inviteTokenRevoked || regenerate) {
+        vendor.inviteToken = generateVendorInviteToken();
+        vendor.inviteTokenCreatedAt = new Date();
+        vendor.inviteTokenRevoked = false;
+        vendor.updatedAt = new Date();
+      }
+
+      await logAudit({
+        req,
+        action: regenerate ? 'REGENERATE_DRIVER_INVITE_LINK' : 'GENERATE_DRIVER_INVITE_LINK',
+        entityType: 'VENDOR',
+        entityId: vendor._id,
+        entityName: vendor.vendorName,
+        summary: `${regenerate ? 'Regenerated' : 'Generated'} driver enrollment link for ${vendor.vendorName}`,
+        details: {
+          vendorId: vendor._id,
+          oldValues: { hasToken: Boolean(oldToken), inviteTokenRevoked: oldRevoked },
+          newValues: { hasToken: true, inviteTokenRevoked: false }
+        }
+      });
+
+      return res.json({
+        success: true,
+        message: regenerate ? 'Driver enrollment link regenerated' : 'Driver enrollment link ready',
+        data: {
+          vendorId: vendor._id,
+          vendorName: vendor.vendorName,
+          is_in_house: Boolean(vendor.is_in_house),
+          inviteToken: vendor.inviteToken,
+          inviteTokenCreatedAt: vendor.inviteTokenCreatedAt,
+          inviteTokenRevoked: false,
+          enrollmentPath: `/join-driver?token=${vendor.inviteToken}`
+        }
+      });
+    }
+
+    const vendor = await Vendor.findById(req.params.id);
+    if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+    const oldToken = vendor.inviteToken || '';
+    const oldRevoked = Boolean(vendor.inviteTokenRevoked);
+
+    if (!vendor.inviteToken || vendor.inviteTokenRevoked || regenerate) {
+      vendor.inviteToken = generateVendorInviteToken();
+      vendor.inviteTokenCreatedAt = new Date();
+      vendor.inviteTokenRevoked = false;
+      await vendor.save();
+    }
+
+    await logAudit({
+      req,
+      action: regenerate ? 'REGENERATE_DRIVER_INVITE_LINK' : 'GENERATE_DRIVER_INVITE_LINK',
+      entityType: 'VENDOR',
+      entityId: vendor._id,
+      entityName: vendor.vendorName,
+      summary: `${regenerate ? 'Regenerated' : 'Generated'} driver enrollment link for ${vendor.vendorName}`,
+      details: {
+        vendorId: vendor._id,
+        oldValues: { hasToken: Boolean(oldToken), inviteTokenRevoked: oldRevoked },
+        newValues: { hasToken: true, inviteTokenRevoked: false }
+      }
+    });
+
+    res.json({
+      success: true,
+      message: regenerate ? 'Driver enrollment link regenerated' : 'Driver enrollment link ready',
+      data: {
+        vendorId: vendor._id,
+        vendorName: vendor.vendorName,
+        is_in_house: Boolean(vendor.is_in_house),
+        inviteToken: vendor.inviteToken,
+        inviteTokenCreatedAt: vendor.inviteTokenCreatedAt,
+        inviteTokenRevoked: false,
+        enrollmentPath: `/join-driver?token=${vendor.inviteToken}`
+      }
+    });
+  } catch (err) {
+    console.error('Error generating enrollment link:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.delete('/vendors/:id/enrollment-link', protect, async (req, res) => {
+  try {
+    if (!isDb()) {
+      const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
+      if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+      const hadToken = Boolean(vendor.inviteToken);
+      vendor.inviteToken = '';
+      vendor.inviteTokenRevoked = true;
+      vendor.updatedAt = new Date();
+
+      await logAudit({
+        req,
+        action: 'REVOKE_DRIVER_INVITE_LINK',
+        entityType: 'VENDOR',
+        entityId: vendor._id,
+        entityName: vendor.vendorName,
+        summary: `Revoked driver enrollment link for ${vendor.vendorName}`,
+        details: {
+          vendorId: vendor._id,
+          oldValues: { hasToken: hadToken, inviteTokenRevoked: false },
+          newValues: { hasToken: false, inviteTokenRevoked: true }
+        }
+      });
+
+      return res.json({ success: true, message: 'Driver enrollment link revoked successfully' });
+    }
+
+    const vendor = await Vendor.findById(req.params.id);
+    if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+    const hadToken = Boolean(vendor.inviteToken);
+    vendor.inviteToken = '';
+    vendor.inviteTokenRevoked = true;
+    await vendor.save();
+
+    await logAudit({
+      req,
+      action: 'REVOKE_DRIVER_INVITE_LINK',
+      entityType: 'VENDOR',
+      entityId: vendor._id,
+      entityName: vendor.vendorName,
+      summary: `Revoked driver enrollment link for ${vendor.vendorName}`,
+      details: {
+        vendorId: vendor._id,
+        oldValues: { hasToken: hadToken, inviteTokenRevoked: false },
+        newValues: { hasToken: false, inviteTokenRevoked: true }
+      }
+    });
+
+    res.json({ success: true, message: 'Driver enrollment link revoked successfully' });
+  } catch (err) {
+    console.error('Error revoking enrollment link:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// --- Public Driver Self-Enrollment Routes (No Login Required) ---
+
+router.get('/public/driver-enroll/:token', async (req, res) => {
+  try {
+    const vendor = await findVendorByInviteToken(req.params.token);
+    if (!vendor) {
+      return res.status(404).json({
+        success: false,
+        message: 'This driver enrollment link is invalid, expired, or has been revoked.'
+      });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        vendorId: vendor._id,
+        vendorName: vendor.vendorName,
+        is_in_house: Boolean(vendor.is_in_house),
+        contactPerson: vendor.contactPerson
+      }
+    });
+  } catch (err) {
+    console.error('Error resolving public driver enrollment link:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/public/driver-enroll/:token', async (req, res) => {
+  try {
+    const vendor = await findVendorByInviteToken(req.params.token);
+    if (!vendor) {
+      return res.status(404).json({
+        success: false,
+        message: 'This driver enrollment link is invalid, expired, or has been revoked.'
+      });
+    }
+
+    const {
+      fullName,
+      driverName,
+      email,
+      phone,
+      address,
+      hasTrLicense,
+      hasPoliceVerification,
+      hasAadhaarCard,
+      hasPanCard,
+      preferredLanguage
+    } = req.body || {};
+
+    const cleanName = String(fullName || driverName || '').trim();
+    const cleanPhone = String(phone || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanAddress = String(address || '').trim();
+
+    if (!cleanName || cleanName.length < 2) {
+      return res.status(400).json({ success: false, message: 'Full Name is required' });
+    }
+    if (!cleanPhone || !isValidPhone(cleanPhone)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid 10-digit mobile / WhatsApp number' });
+    }
+    if (cleanEmail && !isValidEmail(cleanEmail)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid Email ID' });
+    }
+    if (!cleanAddress || cleanAddress.length < 5) {
+      return res.status(400).json({ success: false, message: 'Full residential / current address is required' });
+    }
+
+    const trParsed = parseBooleanInput(hasTrLicense);
+    const pvParsed = parseBooleanInput(hasPoliceVerification);
+    const aadhaarParsed = parseBooleanInput(hasAadhaarCard);
+    const panParsed = parseBooleanInput(hasPanCard);
+
+    if (trParsed === null || pvParsed === null || aadhaarParsed === null || panParsed === null) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select Yes or No for TR Licence, Police Verification, Aadhaar Card, and PAN Card'
+      });
+    }
+
+    const incomingLast10 = normalizePhoneDigits(cleanPhone).slice(-10);
+    const duplicate = (vendor.drivers || []).find(d => {
+      const existingLast10 = normalizePhoneDigits(d.phone || '').slice(-10);
+      const st = d.approvalStatus || 'VERIFIED';
+      return existingLast10 === incomingLast10 && st !== 'REJECTED';
+    });
+
+    if (duplicate) {
+      return res.status(409).json({
+        success: false,
+        message: `A driver profile with phone ${cleanPhone} is already registered or pending verification under ${vendor.vendorName}.`
+      });
+    }
+
+    const lang = ['en', 'hi', 'mr'].includes(String(preferredLanguage || '').toLowerCase())
+      ? String(preferredLanguage).toLowerCase()
+      : 'en';
+
+    const driverObj = {
+      driverName: cleanName,
+      phone: cleanPhone,
+      email: cleanEmail,
+      address: cleanAddress,
+      hasTrLicense: trParsed,
+      licenseNumber: '',
+      licenseExpiryDate: null,
+      hasPoliceVerification: pvParsed,
+      policeVerificationStatus: pvParsed ? 'PENDING' : 'NOT_PROVIDED',
+      policeVerificationRef: '',
+      policeVerificationDate: null,
+      hasAadhaarCard: aadhaarParsed,
+      aadhaarNumber: '',
+      hasPanCard: panParsed,
+      panNumber: '',
+      badgeStatus: pvParsed ? 'PENDING' : 'NOT_PROVIDED',
+      approvalStatus: 'PENDING_VERIFICATION',
+      enrollmentSource: 'SELF_ENROLLMENT',
+      preferredLanguage: lang,
+      submittedAt: new Date(),
+      verifiedBy: '',
+      verifiedAt: null,
+      rejectedBy: '',
+      rejectedAt: null,
+      rejectionReason: '',
+      verificationNotes: '',
+      status: false
+    };
+
+    let createdDrv = null;
+    if (!isDb()) {
+      createdDrv = { ...driverObj, _id: 'mock_drv_' + Date.now() };
+      vendor.drivers = vendor.drivers || [];
+      vendor.drivers.push(createdDrv);
+      vendor.updatedAt = new Date();
+    } else {
+      vendor.drivers.push(driverObj);
+      await vendor.save();
+      createdDrv = vendor.drivers[vendor.drivers.length - 1];
+    }
+
+    await logAudit({
+      req: { admin: { _id: 'SELF_ENROLLMENT', username: cleanName, role: 'SYSTEM' } },
+      action: 'DRIVER_SELF_ENROLLED',
+      entityType: 'DRIVER',
+      entityId: createdDrv._id,
+      entityName: `${cleanName} (${cleanPhone})`,
+      summary: `Driver ${cleanName} self-enrolled under ${vendor.vendorName} (Pending Verification)`,
+      details: {
+        vendorId: vendor._id,
+        vendorName: vendor.vendorName,
+        is_in_house: Boolean(vendor.is_in_house),
+        phone: cleanPhone,
+        hasTrLicense: trParsed,
+        hasPoliceVerification: pvParsed,
+        hasAadhaarCard: aadhaarParsed,
+        hasPanCard: panParsed,
+        approvalStatus: 'PENDING_VERIFICATION',
+        preferredLanguage: lang
+      }
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `Application submitted under ${vendor.vendorName}. Operations staff will verify by phone.`,
+      data: {
+        driverId: createdDrv._id,
+        driverName: createdDrv.driverName,
+        phone: createdDrv.phone,
+        vendorId: vendor._id,
+        vendorName: vendor.vendorName,
+        approvalStatus: 'PENDING_VERIFICATION'
+      }
+    });
+  } catch (err) {
+    console.error('Error submitting public driver enrollment:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// --- Cross-Vendor Drivers & Pending Verification Queue (Admin & Dispatcher) ---
+
+router.get('/drivers', protect, async (req, res) => {
+  try {
+    const { approvalStatus, vendorId, search } = req.query;
+    let vendors = [];
+
+    if (!isDb()) {
+      vendors = [...mockVendors];
+    } else {
+      const dbVendors = await Vendor.find().sort({ createdAt: -1 });
+      vendors = dbVendors.map(v => v.toObject());
+    }
+
+    if (vendorId && vendorId !== 'ALL') {
+      vendors = vendors.filter(v => String(v._id) === String(vendorId));
+    }
+
+    let allDrivers = [];
+    vendors.forEach(v => {
+      (v.drivers || []).forEach(d => {
+        const appStatus = d.approvalStatus || 'VERIFIED';
+        allDrivers.push({
+          ...d,
+          approvalStatus: appStatus,
+          vendorId: v._id,
+          vendorName: v.vendorName,
+          is_in_house: Boolean(v.is_in_house),
+          licenseAlert: getExpiryStatus(d.licenseExpiryDate)
+        });
+      });
+    });
+
+    const counts = {
+      all: allDrivers.length,
+      pending: allDrivers.filter(d => d.approvalStatus === 'PENDING_VERIFICATION').length,
+      verified: allDrivers.filter(d => d.approvalStatus === 'VERIFIED').length,
+      rejected: allDrivers.filter(d => d.approvalStatus === 'REJECTED').length
+    };
+
+    if (approvalStatus && approvalStatus !== 'ALL') {
+      const target = approvalStatus.trim().toUpperCase();
+      allDrivers = allDrivers.filter(d => d.approvalStatus === target);
+    }
+
+    if (search) {
+      const s = search.trim().toLowerCase();
+      allDrivers = allDrivers.filter(d =>
+        (d.driverName || '').toLowerCase().includes(s) ||
+        (d.phone || '').toLowerCase().includes(s) ||
+        (d.vendorName || '').toLowerCase().includes(s) ||
+        (d.licenseNumber || '').toLowerCase().includes(s) ||
+        (d.email || '').toLowerCase().includes(s)
+      );
+    }
+
+    const orderRank = { PENDING_VERIFICATION: 0, VERIFIED: 1, REJECTED: 2 };
+    allDrivers.sort((a, b) => {
+      const rA = orderRank[a.approvalStatus] ?? 9;
+      const rB = orderRank[b.approvalStatus] ?? 9;
+      if (rA !== rB) return rA - rB;
+      return new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0);
+    });
+
+    res.json({ success: true, count: allDrivers.length, counts, data: allDrivers });
+  } catch (err) {
+    console.error('Error fetching drivers queue:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // --- Vendor Drivers Sub-routes ---
 
 router.post('/vendors/:id/drivers', protect, requireAdmin, async (req, res) => {
@@ -1633,9 +2283,21 @@ router.post('/vendors/:id/drivers', protect, requireAdmin, async (req, res) => {
     const {
       driverName,
       phone,
+      email,
+      address,
+      hasTrLicense,
       licenseNumber,
       licenseExpiryDate,
+      hasPoliceVerification,
+      policeVerificationStatus,
+      policeVerificationRef,
+      policeVerificationDate,
+      hasAadhaarCard,
+      aadhaarNumber,
+      hasPanCard,
+      panNumber,
       badgeStatus,
+      verificationNotes,
       status
     } = req.body;
 
@@ -1649,9 +2311,27 @@ router.post('/vendors/:id/drivers', protect, requireAdmin, async (req, res) => {
     const driverObj = {
       driverName: driverName.trim(),
       phone: phone.trim(),
+      email: (email || '').trim().toLowerCase(),
+      address: (address || '').trim(),
+      hasTrLicense: parseBooleanInput(hasTrLicense),
       licenseNumber: (licenseNumber || '').trim().toUpperCase(),
       licenseExpiryDate: licenseExpiryDate ? new Date(licenseExpiryDate) : null,
+      hasPoliceVerification: parseBooleanInput(hasPoliceVerification),
+      policeVerificationStatus: ['COMPLETED', 'IN_PROCESS', 'PENDING', 'NOT_PROVIDED'].includes(policeVerificationStatus)
+        ? policeVerificationStatus
+        : (badgeStatus === 'VERIFIED' ? 'COMPLETED' : badgeStatus === 'PENDING' ? 'PENDING' : 'NOT_PROVIDED'),
+      policeVerificationRef: (policeVerificationRef || '').trim(),
+      policeVerificationDate: policeVerificationDate ? new Date(policeVerificationDate) : null,
+      hasAadhaarCard: parseBooleanInput(hasAadhaarCard),
+      aadhaarNumber: (aadhaarNumber || '').trim(),
+      hasPanCard: parseBooleanInput(hasPanCard),
+      panNumber: (panNumber || '').trim().toUpperCase(),
       badgeStatus: ['VERIFIED', 'PENDING', 'NOT_PROVIDED'].includes(badgeStatus) ? badgeStatus : 'NOT_PROVIDED',
+      approvalStatus: 'VERIFIED',
+      enrollmentSource: 'MANUAL',
+      verifiedBy: req.admin ? req.admin.username : 'admin',
+      verifiedAt: new Date(),
+      verificationNotes: (verificationNotes || '').trim(),
       status: status !== undefined ? Boolean(status) : true
     };
 
@@ -1699,16 +2379,13 @@ router.post('/vendors/:id/drivers', protect, requireAdmin, async (req, res) => {
   }
 });
 
-router.put('/vendors/:id/drivers/:driverId', protect, requireAdmin, async (req, res) => {
+router.put('/vendors/:id/drivers/:driverId', protect, async (req, res) => {
   try {
-    const {
-      driverName,
-      phone,
-      licenseNumber,
-      licenseExpiryDate,
-      badgeStatus,
-      status
-    } = req.body;
+    const trackedDriverFields = [
+      'driverName', 'phone', 'email', 'address', 'hasTrLicense', 'licenseNumber', 'licenseExpiryDate',
+      'hasPoliceVerification', 'policeVerificationStatus', 'policeVerificationRef', 'policeVerificationDate',
+      'hasAadhaarCard', 'aadhaarNumber', 'hasPanCard', 'panNumber', 'badgeStatus', 'approvalStatus', 'verificationNotes', 'status'
+    ];
 
     if (!isDb()) {
       const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
@@ -1716,12 +2393,10 @@ router.put('/vendors/:id/drivers/:driverId', protect, requireAdmin, async (req, 
       const driver = vendor.drivers.find(d => String(d._id) === String(req.params.driverId));
       if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
 
-      if (driverName) driver.driverName = driverName.trim();
-      if (phone) driver.phone = phone.trim();
-      if (licenseNumber !== undefined) driver.licenseNumber = licenseNumber.trim().toUpperCase();
-      if (licenseExpiryDate !== undefined) driver.licenseExpiryDate = licenseExpiryDate ? new Date(licenseExpiryDate) : null;
-      if (badgeStatus) driver.badgeStatus = ['VERIFIED', 'PENDING', 'NOT_PROVIDED'].includes(badgeStatus) ? badgeStatus : driver.badgeStatus;
-      if (status !== undefined) driver.status = Boolean(status);
+      const beforeSnap = snapshotDriver(driver);
+      applyDriverUpdates(driver, req.body);
+      const afterSnap = snapshotDriver(driver);
+      const { oldValues, newValues } = diffFields(beforeSnap, afterSnap, trackedDriverFields);
 
       await logAudit({
         req,
@@ -1729,7 +2404,8 @@ router.put('/vendors/:id/drivers/:driverId', protect, requireAdmin, async (req, 
         entityType: 'DRIVER',
         entityId: driver._id,
         entityName: `${driver.driverName} (${driver.phone})`,
-        details: { vendorId: vendor._id, badgeStatus: driver.badgeStatus }
+        summary: `Updated driver details for ${driver.driverName} under ${vendor.vendorName}`,
+        details: { vendorId: vendor._id, vendorName: vendor.vendorName, badgeStatus: driver.badgeStatus, oldValues, newValues }
       });
 
       return res.json({ success: true, message: 'Driver updated successfully', data: driver });
@@ -1741,14 +2417,11 @@ router.put('/vendors/:id/drivers/:driverId', protect, requireAdmin, async (req, 
     const driver = vendor.drivers.id(req.params.driverId);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
 
-    if (driverName) driver.driverName = driverName.trim();
-    if (phone) driver.phone = phone.trim();
-    if (licenseNumber !== undefined) driver.licenseNumber = licenseNumber.trim().toUpperCase();
-    if (licenseExpiryDate !== undefined) driver.licenseExpiryDate = licenseExpiryDate ? new Date(licenseExpiryDate) : null;
-    if (badgeStatus) driver.badgeStatus = ['VERIFIED', 'PENDING', 'NOT_PROVIDED'].includes(badgeStatus) ? badgeStatus : driver.badgeStatus;
-    if (status !== undefined) driver.status = Boolean(status);
-
+    const beforeSnap = snapshotDriver(driver.toObject());
+    applyDriverUpdates(driver, req.body);
     await vendor.save();
+    const afterSnap = snapshotDriver(driver.toObject());
+    const { oldValues, newValues } = diffFields(beforeSnap, afterSnap, trackedDriverFields);
 
     await logAudit({
       req,
@@ -1756,12 +2429,184 @@ router.put('/vendors/:id/drivers/:driverId', protect, requireAdmin, async (req, 
       entityType: 'DRIVER',
       entityId: driver._id,
       entityName: `${driver.driverName} (${driver.phone})`,
-      details: { vendorId: vendor._id, vendorName: vendor.vendorName, badgeStatus: driver.badgeStatus }
+      summary: `Updated driver details for ${driver.driverName} under ${vendor.vendorName}`,
+      details: { vendorId: vendor._id, vendorName: vendor.vendorName, badgeStatus: driver.badgeStatus, oldValues, newValues }
     });
 
     res.json({ success: true, message: 'Driver updated successfully', data: driver });
   } catch (err) {
     console.error('Error updating driver:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/vendors/:id/drivers/:driverId/verify', protect, async (req, res) => {
+  try {
+    const trackedDriverFields = [
+      'driverName', 'phone', 'email', 'address', 'hasTrLicense', 'licenseNumber', 'licenseExpiryDate',
+      'hasPoliceVerification', 'policeVerificationStatus', 'policeVerificationRef', 'policeVerificationDate',
+      'hasAadhaarCard', 'aadhaarNumber', 'hasPanCard', 'panNumber', 'badgeStatus', 'approvalStatus', 'verificationNotes', 'status'
+    ];
+    const staffUser = req.admin ? (req.admin.username || req.admin.fullName || 'staff') : 'staff';
+
+    if (!isDb()) {
+      const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
+      if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+      const driver = vendor.drivers.find(d => String(d._id) === String(req.params.driverId));
+      if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+      const beforeSnap = snapshotDriver(driver);
+      applyDriverUpdates(driver, req.body || {});
+      driver.approvalStatus = 'VERIFIED';
+      driver.status = true;
+      driver.verifiedBy = staffUser;
+      driver.verifiedAt = new Date();
+      driver.rejectionReason = '';
+      vendor.updatedAt = new Date();
+
+      const afterSnap = snapshotDriver(driver);
+      const { oldValues, newValues } = diffFields(beforeSnap, afterSnap, trackedDriverFields);
+
+      await logAudit({
+        req,
+        action: 'VERIFY_DRIVER',
+        entityType: 'DRIVER',
+        entityId: driver._id,
+        entityName: `${driver.driverName} (${driver.phone})`,
+        summary: `Verified & confirmed driver ${driver.driverName} under ${vendor.vendorName}`,
+        details: { vendorId: vendor._id, vendorName: vendor.vendorName, verifiedBy: staffUser, oldValues, newValues }
+      });
+
+      return res.json({
+        success: true,
+        message: `Driver ${driver.driverName} verified and activated under ${vendor.vendorName}`,
+        data: { ...driver, vendorId: vendor._id, vendorName: vendor.vendorName, licenseAlert: getExpiryStatus(driver.licenseExpiryDate) }
+      });
+    }
+
+    const vendor = await Vendor.findById(req.params.id);
+    if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+    const driver = vendor.drivers.id(req.params.driverId);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    const beforeSnap = snapshotDriver(driver.toObject());
+    applyDriverUpdates(driver, req.body || {});
+    driver.approvalStatus = 'VERIFIED';
+    driver.status = true;
+    driver.verifiedBy = staffUser;
+    driver.verifiedAt = new Date();
+    driver.rejectionReason = '';
+
+    await vendor.save();
+    const afterSnap = snapshotDriver(driver.toObject());
+    const { oldValues, newValues } = diffFields(beforeSnap, afterSnap, trackedDriverFields);
+
+    await logAudit({
+      req,
+      action: 'VERIFY_DRIVER',
+      entityType: 'DRIVER',
+      entityId: driver._id,
+      entityName: `${driver.driverName} (${driver.phone})`,
+      summary: `Verified & confirmed driver ${driver.driverName} under ${vendor.vendorName}`,
+      details: { vendorId: vendor._id, vendorName: vendor.vendorName, verifiedBy: staffUser, oldValues, newValues }
+    });
+
+    res.json({
+      success: true,
+      message: `Driver ${driver.driverName} verified and activated under ${vendor.vendorName}`,
+      data: { ...driver.toObject(), vendorId: vendor._id, vendorName: vendor.vendorName, licenseAlert: getExpiryStatus(driver.licenseExpiryDate) }
+    });
+  } catch (err) {
+    console.error('Error verifying driver:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/vendors/:id/drivers/:driverId/reject', protect, async (req, res) => {
+  try {
+    const reason = String((req.body && (req.body.rejectionReason || req.body.reason)) || '').trim();
+    if (!reason) {
+      return res.status(400).json({ success: false, message: 'Rejection reason is required' });
+    }
+
+    const trackedDriverFields = ['approvalStatus', 'status', 'rejectionReason', 'verificationNotes'];
+    const staffUser = req.admin ? (req.admin.username || req.admin.fullName || 'staff') : 'staff';
+
+    if (!isDb()) {
+      const vendor = mockVendors.find(v => String(v._id) === String(req.params.id));
+      if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+      const driver = vendor.drivers.find(d => String(d._id) === String(req.params.driverId));
+      if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+      const beforeSnap = snapshotDriver(driver);
+      if (req.body.verificationNotes !== undefined) {
+        driver.verificationNotes = String(req.body.verificationNotes || '').trim();
+      }
+      driver.approvalStatus = 'REJECTED';
+      driver.status = false;
+      driver.rejectedBy = staffUser;
+      driver.rejectedAt = new Date();
+      driver.rejectionReason = reason;
+      vendor.updatedAt = new Date();
+
+      const afterSnap = snapshotDriver(driver);
+      const { oldValues, newValues } = diffFields(beforeSnap, afterSnap, trackedDriverFields);
+
+      await logAudit({
+        req,
+        action: 'REJECT_DRIVER',
+        entityType: 'DRIVER',
+        entityId: driver._id,
+        entityName: `${driver.driverName} (${driver.phone})`,
+        summary: `Rejected driver ${driver.driverName} under ${vendor.vendorName}: ${reason}`,
+        details: { vendorId: vendor._id, vendorName: vendor.vendorName, rejectedBy: staffUser, rejectionReason: reason, oldValues, newValues }
+      });
+
+      return res.json({
+        success: true,
+        message: `Driver ${driver.driverName} rejected`,
+        data: { ...driver, vendorId: vendor._id, vendorName: vendor.vendorName }
+      });
+    }
+
+    const vendor = await Vendor.findById(req.params.id);
+    if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+    const driver = vendor.drivers.id(req.params.driverId);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    const beforeSnap = snapshotDriver(driver.toObject());
+    if (req.body.verificationNotes !== undefined) {
+      driver.verificationNotes = String(req.body.verificationNotes || '').trim();
+    }
+    driver.approvalStatus = 'REJECTED';
+    driver.status = false;
+    driver.rejectedBy = staffUser;
+    driver.rejectedAt = new Date();
+    driver.rejectionReason = reason;
+
+    await vendor.save();
+    const afterSnap = snapshotDriver(driver.toObject());
+    const { oldValues, newValues } = diffFields(beforeSnap, afterSnap, trackedDriverFields);
+
+    await logAudit({
+      req,
+      action: 'REJECT_DRIVER',
+      entityType: 'DRIVER',
+      entityId: driver._id,
+      entityName: `${driver.driverName} (${driver.phone})`,
+      summary: `Rejected driver ${driver.driverName} under ${vendor.vendorName}: ${reason}`,
+      details: { vendorId: vendor._id, vendorName: vendor.vendorName, rejectedBy: staffUser, rejectionReason: reason, oldValues, newValues }
+    });
+
+    res.json({
+      success: true,
+      message: `Driver ${driver.driverName} rejected`,
+      data: { ...driver.toObject(), vendorId: vendor._id, vendorName: vendor.vendorName }
+    });
+  } catch (err) {
+    console.error('Error rejecting driver:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 });
@@ -2088,6 +2933,12 @@ router.post('/bookings', protect, async (req, res) => {
     };
     delete bookingData._id;
 
+    // Guard: Do not allow assigning Pending Verification / Rejected / Inactive registered drivers
+    const assignErr = await validateDriverAssignable(bookingData);
+    if (assignErr) {
+      return res.status(400).json({ success: false, message: assignErr });
+    }
+
     // Check non-blocking warnings
     const warnings = await checkBookingWarnings(bookingData);
 
@@ -2161,6 +3012,13 @@ router.put('/bookings/:id', protect, async (req, res) => {
       );
       if (!b) return res.status(404).json({ success: false, message: 'Booking not found' });
 
+      // Guard: Do not allow assigning Pending Verification / Rejected / Inactive registered drivers
+      const candidateBooking = { ...b, ...payload };
+      const assignErr = await validateDriverAssignable(candidateBooking);
+      if (assignErr) {
+        return res.status(400).json({ success: false, message: assignErr });
+      }
+
       // Apply changes
       Object.assign(b, payload);
       b.updatedBy = username;
@@ -2201,6 +3059,12 @@ router.put('/bookings/:id', protect, async (req, res) => {
 
     const booking = await findBookingDoc(req.params.id);
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
+
+    const candidateBooking = { ...booking.toObject(), ...payload };
+    const assignErr = await validateDriverAssignable(candidateBooking);
+    if (assignErr) {
+      return res.status(400).json({ success: false, message: assignErr });
+    }
 
     Object.assign(booking, payload);
     booking.updatedBy = username;
@@ -3083,6 +3947,162 @@ router.post('/audit-logs', protect, async (req, res) => {
   } catch (err) {
     console.error('Error logging audit from client:', err);
     return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// =========================================================================
+// 7. VENDOR PAYOUTS & REPORTS (EXCLUDES is_in_house = true FROM EXTERNAL PAYOUTS)
+// =========================================================================
+
+router.get('/vendor-payouts', protect, async (req, res) => {
+  try {
+    const { fromDate, toDate, vendorId, includeInHouse } = req.query;
+
+    let vendors = [];
+    let bookings = [];
+
+    if (!isDb()) {
+      vendors = [...mockVendors];
+      bookings = [...mockBookings];
+    } else {
+      const [dbVendors, dbBookings] = await Promise.all([
+        Vendor.find().lean(),
+        AggregatorBooking.find({ status: { $ne: 'STATUS_CANCEL' } }).lean()
+      ]);
+      vendors = dbVendors;
+      bookings = dbBookings;
+    }
+
+    const vendorById = new Map();
+    const vendorByName = new Map();
+    vendors.forEach(v => {
+      vendorById.set(String(v._id), v);
+      if (v.vendorName) vendorByName.set(v.vendorName.trim().toLowerCase(), v);
+    });
+
+    let filtered = bookings.filter(b => b.status !== 'STATUS_CANCEL' && !b.cancelled && (b.vendorId || b.vendorName));
+
+    if (fromDate) {
+      const from = new Date(fromDate);
+      filtered = filtered.filter(b => b.travelDate && new Date(b.travelDate) >= from);
+    }
+    if (toDate) {
+      const to = new Date(toDate);
+      to.setHours(23, 59, 59, 999);
+      filtered = filtered.filter(b => b.travelDate && new Date(b.travelDate) <= to);
+    }
+    if (vendorId && vendorId !== 'ALL') {
+      filtered = filtered.filter(b => String(b.vendorId) === String(vendorId) || b.vendorName === vendorId);
+    }
+
+    const vendorTotalsMap = new Map();
+    const externalRows = [];
+    const inHouseRows = [];
+
+    let externalTripCount = 0;
+    let externalGrossTotal = 0;
+    let externalPenaltyTotal = 0;
+    let externalCashGivenTotal = 0;
+    let externalNetPayable = 0;
+
+    let inHouseTripCount = 0;
+    let inHouseExcludedTotal = 0;
+
+    filtered.forEach(b => {
+      const matchedVendor =
+        (b.vendorId && vendorById.get(String(b.vendorId))) ||
+        (b.vendorName && vendorByName.get(String(b.vendorName).trim().toLowerCase())) ||
+        null;
+
+      const isInHouse = matchedVendor ? Boolean(matchedVendor.is_in_house) : false;
+      const vKey = matchedVendor ? String(matchedVendor._id) : `name:${b.vendorName || 'Ad-hoc'}`;
+      const vName = matchedVendor ? matchedVendor.vendorName : (b.vendorName || 'Ad-hoc Vendor');
+
+      const grossRate = Number(b.vendorFixRate || 0);
+      const penalty = Number(b.vendorPenalty || 0);
+      const cashGiven = Number(b.cashToVendor || 0);
+      const netPayable = Math.max(0, grossRate - penalty - cashGiven);
+
+      const row = {
+        bookingId: b._id,
+        bookingNo: b.bookingNo,
+        dutySlipNo: b.dutySlipNo,
+        travelDate: b.travelDate,
+        clientName: b.clientName,
+        vehicleNumber: b.vehicleNumber,
+        driverName: b.driverName,
+        status: b.status,
+        vendorId: matchedVendor ? matchedVendor._id : (b.vendorId || ''),
+        vendorName: vName,
+        is_in_house: isInHouse,
+        grossRate,
+        penalty,
+        cashGiven,
+        netPayable
+      };
+
+      if (!vendorTotalsMap.has(vKey)) {
+        vendorTotalsMap.set(vKey, {
+          vendorId: matchedVendor ? matchedVendor._id : '',
+          vendorName: vName,
+          is_in_house: isInHouse,
+          tripCount: 0,
+          grossTotal: 0,
+          penaltyTotal: 0,
+          cashGivenTotal: 0,
+          netPayable: 0
+        });
+      }
+      const agg = vendorTotalsMap.get(vKey);
+      agg.tripCount += 1;
+      agg.grossTotal += grossRate;
+      agg.penaltyTotal += penalty;
+      agg.cashGivenTotal += cashGiven;
+      agg.netPayable += netPayable;
+
+      if (isInHouse) {
+        inHouseTripCount += 1;
+        inHouseExcludedTotal += netPayable;
+        inHouseRows.push(row);
+      } else {
+        externalTripCount += 1;
+        externalGrossTotal += grossRate;
+        externalPenaltyTotal += penalty;
+        externalCashGivenTotal += cashGiven;
+        externalNetPayable += netPayable;
+        externalRows.push(row);
+      }
+    });
+
+    const allAgg = Array.from(vendorTotalsMap.values());
+    const externalVendors = allAgg.filter(v => !v.is_in_house).sort((a, b) => b.netPayable - a.netPayable);
+    const inHouseVendors = allAgg.filter(v => v.is_in_house);
+
+    const includeInHouseBool = String(includeInHouse || 'false').toLowerCase() === 'true';
+
+    res.json({
+      success: true,
+      data: {
+        summary: {
+          externalVendorCount: externalVendors.length,
+          externalTripCount,
+          externalGrossTotal,
+          externalPenaltyTotal,
+          externalCashGivenTotal,
+          externalNetPayable,
+          inHouseVendorCount: inHouseVendors.length,
+          inHouseTripCount,
+          inHouseExcludedTotal
+        },
+        externalVendors,
+        inHouseVendors,
+        bookings: includeInHouseBool ? [...externalRows, ...inHouseRows] : externalRows,
+        inHouseBookings: inHouseRows
+      }
+    });
+  } catch (err) {
+    console.error('Error computing vendor payouts:', err);
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 

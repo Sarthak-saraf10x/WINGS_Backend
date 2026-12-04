@@ -343,6 +343,10 @@ let mockVendors = [
   {
     _id: 'mock_v1',
     vendorName: 'Om Sai Tour & Travels',
+    is_in_house: false,
+    inviteToken: 'vnd_omsai_8f3a1c92e4',
+    inviteTokenCreatedAt: new Date('2026-11-20'),
+    inviteTokenRevoked: false,
     contactPerson: 'Santosh Jadhav',
     phone: '+91 98901 23456',
     email: 'omsai.travels@gmail.com',
@@ -418,6 +422,10 @@ let mockVendors = [
   {
     _id: 'mock_v2',
     vendorName: 'Balaji Fleet Aggregators (Ad-hoc Partner)',
+    is_in_house: false,
+    inviteToken: 'vnd_balaji_9d2b4e71a0',
+    inviteTokenCreatedAt: new Date('2026-11-20'),
+    inviteTokenRevoked: false,
     contactPerson: 'Mahesh Shinde',
     phone: '+91 94220 87654',
     email: 'balajifleet.pune@yahoo.com',
@@ -440,6 +448,10 @@ let mockVendors = [
   {
     _id: 'mock_v3',
     vendorName: 'Sai Shraddha Cabs & Logistics',
+    is_in_house: false,
+    inviteToken: 'vnd_saishraddha_4c6e8a15b3',
+    inviteTokenCreatedAt: new Date('2026-11-21'),
+    inviteTokenRevoked: false,
     contactPerson: 'Anand Patil',
     phone: '+91 98505 67890',
     email: 'saishraddha.pune@gmail.com',
@@ -504,6 +516,10 @@ let mockVendors = [
   {
     _id: 'mock_v4',
     vendorName: 'Shree Ganesh Travels Pune',
+    is_in_house: false,
+    inviteToken: 'vnd_ganesh_7b1f3d29c8',
+    inviteTokenCreatedAt: new Date('2026-11-21'),
+    inviteTokenRevoked: false,
     contactPerson: 'Sunil Bhosale',
     phone: '+91 97665 43210',
     email: 'shreeganesh.cabs@gmail.com',
@@ -538,12 +554,87 @@ let mockVendors = [
         licenseNumber: 'MH1220220078901',
         licenseExpiryDate: d3License,
         badgeStatus: 'VERIFIED',
+        approvalStatus: 'VERIFIED',
+        enrollmentSource: 'MANUAL',
         status: true
       }
     ],
     createdBy: 'dispatcher1',
     createdAt: new Date('2026-11-21'),
     updatedAt: new Date('2026-11-22')
+  },
+  {
+    _id: 'mock_v5',
+    vendorName: 'Wings Travels',
+    is_in_house: true,
+    inviteToken: 'vnd_wingstravels_inhouse_5e8a2c',
+    inviteTokenCreatedAt: new Date('2026-11-20'),
+    inviteTokenRevoked: false,
+    contactPerson: 'Wings Operations Desk',
+    phone: '+91 98220 12345',
+    email: 'fleet@wingstravels.com',
+    address: 'Office No. 402, Business Bay, Pune',
+    gstin: '27AAACR1234M1Z5',
+    pan: 'AAACR1234M',
+    bankDetails: {
+      bankName: 'HDFC Bank Ltd.',
+      accountNumber: '50200012345678',
+      ifsc: 'HDFC0000123'
+    },
+    defaultCommissionNotes: 'In-House Company Fleet (Excluded from external vendor payouts)',
+    status: true,
+    vehicles: [
+      {
+        _id: 'mock_veh7',
+        registrationNumber: 'MH12 WT0001',
+        vehicleCategory: 'Sedan A/C',
+        vehicleModel: 'Honda City White (In-House)',
+        insuranceExpiryDate: v1Insurance,
+        fitnessExpiryDate: v1Fitness,
+        permitExpiryDate: v1Fitness,
+        pucExpiryDate: v1Insurance,
+        status: true
+      }
+    ],
+    drivers: [
+      {
+        _id: 'mock_drv6',
+        driverName: 'Sagar Kulkarni',
+        phone: '+91 98220 99111',
+        licenseNumber: 'MH1220190099111',
+        licenseExpiryDate: d3License,
+        badgeStatus: 'VERIFIED',
+        policeVerificationStatus: 'COMPLETED',
+        approvalStatus: 'VERIFIED',
+        enrollmentSource: 'MANUAL',
+        status: true
+      },
+      {
+        _id: 'mock_drv7_pending',
+        driverName: 'Nitin More',
+        phone: '+91 97640 11223',
+        email: 'nitin.more@gmail.com',
+        address: 'Flat 4, Warje Malwadi, Pune 411058',
+        hasTrLicense: true,
+        licenseNumber: '',
+        licenseExpiryDate: null,
+        hasPoliceVerification: true,
+        policeVerificationStatus: 'PENDING',
+        policeVerificationRef: '',
+        policeVerificationDate: null,
+        hasAadhaarCard: true,
+        hasPanCard: true,
+        badgeStatus: 'PENDING',
+        approvalStatus: 'PENDING_VERIFICATION',
+        enrollmentSource: 'SELF_ENROLLMENT',
+        preferredLanguage: 'mr',
+        submittedAt: new Date('2026-11-23T10:30:00Z'),
+        status: false
+      }
+    ],
+    createdBy: 'admin',
+    createdAt: new Date('2026-11-20'),
+    updatedAt: new Date('2026-11-23')
   }
 ];
 
