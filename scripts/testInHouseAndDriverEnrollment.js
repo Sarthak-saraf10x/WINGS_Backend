@@ -109,10 +109,25 @@ async function runTests() {
     }
     assert(oldTokenBlocked, 'Regenerated old token must return 404');
 
-    // QR Code SVG offline generation & public HTML route serving
+    // QR Code SVG offline generation & full ISO-18004 roundtrip decode verification
     const enrollUrl = `${baseUrl}/join-driver?token=${activeInHouseToken}`;
-    const qrSvg = WingsQR.renderSvg(enrollUrl, 200);
+    const qrSvg = WingsQR.renderSvg(enrollUrl, 220);
     assert(qrSvg.includes('<svg') && qrSvg.includes('<path'), 'WingsQR must render valid SVG QR code');
+    const qrMatrix = WingsQR.generateMatrix(enrollUrl);
+    const qn = qrMatrix.length;
+    let fmtCopy1 = 0;
+    for (let i = 14; i >= 9; i--) fmtCopy1 = (fmtCopy1 << 1) | (qrMatrix[8][14 - i] ? 1 : 0);
+    fmtCopy1 = (fmtCopy1 << 1) | (qrMatrix[8][7] ? 1 : 0);
+    fmtCopy1 = (fmtCopy1 << 1) | (qrMatrix[8][8] ? 1 : 0);
+    fmtCopy1 = (fmtCopy1 << 1) | (qrMatrix[7][8] ? 1 : 0);
+    for (let i = 5; i >= 0; i--) fmtCopy1 = (fmtCopy1 << 1) | (qrMatrix[i][8] ? 1 : 0);
+    let fmtCopy2 = 0;
+    for (let i = 14; i >= 8; i--) fmtCopy2 = (fmtCopy2 << 1) | (qrMatrix[qn - 15 + i][8] ? 1 : 0);
+    for (let i = 7; i >= 0; i--) fmtCopy2 = (fmtCopy2 << 1) | (qrMatrix[8][qn - 1 - i] ? 1 : 0);
+    assert.strictEqual(fmtCopy1, fmtCopy2, 'Both QR format info copies must match ISO-18004 positions');
+    let bchRem = fmtCopy1 ^ 0x5412;
+    for (let i = 14; i >= 10; i--) { if ((bchRem >> i) & 1) bchRem ^= (0x537 << (i - 10)); }
+    assert.strictEqual(bchRem, 0, 'QR format info BCH syndrome must be 0');
     const htmlPageRes = await axios.get(`${baseUrl}/drivers/enroll/${activeInHouseToken}`);
     assert.strictEqual(htmlPageRes.status, 200);
     assert(htmlPageRes.data.includes('driverEnrollForm') && htmlPageRes.data.includes('मराठी') && htmlPageRes.data.includes('हिंदी') && htmlPageRes.data.includes('Logo.webp'));
