@@ -8,17 +8,19 @@ const Admin = require('../models/Admin');
 const Company = require('../models/Company');
 const Vendor = require('../models/Vendor');
 const AggregatorBooking = require('../models/AggregatorBooking');
+const AggregatorPackage = require('../models/AggregatorPackage');
 const AuditLog = require('../models/AuditLog');
 const { protect, requireAdmin } = require('../middleware/auth');
 const { logAudit, getAuditLogs } = require('../services/auditService');
-const { calculateInvoiceForBooking } = require('../services/invoiceService');
+const { calculateInvoiceForBooking, parseFlexibleRateString } = require('../services/invoiceService');
 const upload = require('../middleware/multer');
 const {
   mockBrokerProfile,
   mockUsers,
   mockCompanies,
   mockVendors,
-  mockBookings
+  mockBookings,
+  mockAggregatorPackages
 } = require('../config/aggregatorMockStore');
 
 const isDb = () => mongoose.connection.readyState === 1;
@@ -47,8 +49,25 @@ async function findCompanyDoc(id, name) {
     if (c) return c;
   }
   if (name) {
-    const c = await Company.findOne({ companyName: name });
+    const trimmed = String(name).trim();
+    const c = await Company.findOne({ companyName: trimmed });
     if (c) return c;
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const cInsensitive = await Company.findOne({ companyName: { $regex: `^${escaped}$`, $options: 'i' } });
+    if (cInsensitive) return cInsensitive;
+  }
+  return null;
+}
+
+function findMockCompany(id, name) {
+  if (id) {
+    const byId = mockCompanies.find(c => String(c._id) === String(id));
+    if (byId) return byId;
+  }
+  if (name) {
+    const nameLower = String(name).trim().toLowerCase();
+    const byName = mockCompanies.find(c => String(c.companyName || '').trim().toLowerCase() === nameLower);
+    if (byName) return byName;
   }
   return null;
 }
@@ -829,7 +848,7 @@ router.post('/companies', protect, requireAdmin, async (req, res) => {
       stateCode: stateCode.trim().toUpperCase(),
       gstin: cleanGstin,
       creditPeriodDays: Number(creditPeriodDays) || 30,
-      gstRate: gstRate !== undefined ? Number(gstRate) : 5.0,
+      gstRate: gstRate !== undefined ? Number(gstRate) : 18.0,
       billingCalculationMode: billingCalculationMode || 'GARAGE_TO_GARAGE',
       extraHourRoundingRule: extraHourRoundingRule || 'ROUND_60_MIN',
       fuelSurchargeRule: fuelSurchargeRule || { ruleType: 'NONE', value: 0 },
@@ -2926,6 +2945,168 @@ router.get('/bookings/:id', protect, async (req, res) => {
   }
 });
 
+const TRACKED_POST_REVERT_FIELDS = [
+  { key: 'garageOutKm', nested: 'dutyCloseReadings', label: 'Garage Out KM' },
+  { key: 'garageOutTime', nested: 'dutyCloseReadings', label: 'Garage Out Time' },
+  { key: 'reportingKm', nested: 'dutyCloseReadings', label: 'Reporting KM' },
+  { key: 'reportingTime', nested: 'dutyCloseReadings', label: 'Start / Reporting Time' },
+  { key: 'releasingKm', nested: 'dutyCloseReadings', label: 'Closing / Releasing KM' },
+  { key: 'releasingTime', nested: 'dutyCloseReadings', label: 'End / Releasing Time' },
+  { key: 'garageInKm', nested: 'dutyCloseReadings', label: 'Garage In KM' },
+  { key: 'garageInTime', nested: 'dutyCloseReadings', label: 'Garage In Time' },
+  { key: 'totalKms', nested: 'dutyCloseReadings', label: 'Total KMs' },
+  { key: 'totalHours', nested: 'dutyCloseReadings', label: 'Total Hours' },
+  { key: 'totalDays', nested: 'dutyCloseReadings', label: 'Total Days' },
+  { key: 'totalNights', nested: 'dutyCloseReadings', label: 'Total Nights' },
+  { key: 'driverAllowance', nested: 'dutyCloseReadings', label: 'Driver Allowance (₹)' },
+  { key: 'lateNightCharges', nested: 'dutyCloseReadings', label: 'Night Charges (₹)' },
+  { key: 'permitCharges', nested: 'dutyCloseReadings', label: 'Permit Charges (₹)' },
+  { key: 'fuelSurcharge', nested: 'dutyCloseReadings', label: 'Fuel Surcharge (₹)' },
+  { key: 'tollCharges', nested: 'dutyCloseReadings', label: 'Tolls (₹)' },
+  { key: 'parkingCharges', nested: 'dutyCloseReadings', label: 'Parking (₹)' },
+  { key: 'vehicleType', label: 'Vehicle Type' },
+  { key: 'vehicleSeatingCapacity', label: 'Bus Seating Capacity' },
+  { key: 'packageType', label: 'Package Type' },
+  { key: 'packageRate', label: 'Package Rate' },
+  { key: 'vendorPackage', label: 'Vendor Package' },
+  { key: 'vendorRate', label: 'Vendor Rate' },
+  { key: 'vendorFixRate', label: 'Vendor Fix Rate (₹)' },
+  { key: 'vendorKmRate', label: 'Vendor KM Rate (₹/km)' }
+];
+
+function captureBookingDiffSnapshot(b) {
+  const rd = b.dutyCloseReadings && b.dutyCloseReadings.toObject ? b.dutyCloseReadings.toObject() : (b.dutyCloseReadings || {});
+  return {
+    dutyCloseReadings: { ...rd },
+    vehicleType: b.vehicleType || '',
+    vehicleSeatingCapacity: b.vehicleSeatingCapacity ?? null,
+    packageType: b.packageType || '',
+    packageRate: b.packageRate || '',
+    vendorPackage: b.vendorPackage || '',
+    vendorRate: b.vendorRate || '',
+    vendorFixRate: Number(b.vendorFixRate || 0),
+    vendorKmRate: Number(b.vendorKmRate || 0),
+    invoiceTotal: Number((b.invoiceDetails && b.invoiceDetails.grandTotal) || 0)
+  };
+}
+
+function computePostRevertDiffs(beforeSnap = {}, afterBooking = {}, changedBy = 'admin', changedByRole = 'ADMIN', newInvoiceTotal = null) {
+  const afterSnap = captureBookingDiffSnapshot(afterBooking);
+  const now = new Date();
+  const diffs = [];
+
+  TRACKED_POST_REVERT_FIELDS.forEach(spec => {
+    const oldRaw = spec.nested
+      ? ((beforeSnap[spec.nested] || {})[spec.key])
+      : beforeSnap[spec.key];
+    const newRaw = spec.nested
+      ? ((afterSnap[spec.nested] || {})[spec.key])
+      : afterSnap[spec.key];
+
+    const normOld = (oldRaw === undefined || oldRaw === null) ? '' : String(oldRaw).trim();
+    const normNew = (newRaw === undefined || newRaw === null) ? '' : String(newRaw).trim();
+    if (normOld !== normNew) {
+      diffs.push({
+        field: spec.nested ? `${spec.nested}.${spec.key}` : spec.key,
+        label: spec.label,
+        oldValue: oldRaw ?? '',
+        newValue: newRaw ?? '',
+        changedBy,
+        changedByRole,
+        changedAt: now
+      });
+    }
+  });
+
+  if (newInvoiceTotal !== null && newInvoiceTotal !== undefined) {
+    const prevTot = Number(beforeSnap.invoiceTotal || 0);
+    const nextTot = Number(newInvoiceTotal || 0);
+    if (prevTot !== nextTot) {
+      diffs.push({
+        field: 'invoiceDetails.grandTotal',
+        label: 'Final Invoice Amount (₹)',
+        oldValue: prevTot,
+        newValue: nextTot,
+        changedBy,
+        changedByRole,
+        changedAt: now
+      });
+    }
+  }
+
+  return diffs;
+}
+
+function normalizeBookingVehicleAndRate(payload, existing = {}) {
+  const out = { ...payload };
+  const rawType = payload.vehicleType !== undefined ? String(payload.vehicleType || '').trim() : String(existing.vehicleType || '').trim();
+
+  // Support legacy "Bus - 16 Seater" strings or clean "Bus" + seating capacity
+  const legacyBusMatch = rawType.match(/^bus\s*-\s*(\d+)\s*seater/i);
+  if (legacyBusMatch) {
+    out.vehicleType = 'Bus';
+    if (out.vehicleSeatingCapacity === undefined || out.vehicleSeatingCapacity === null || out.vehicleSeatingCapacity === '') {
+      out.vehicleSeatingCapacity = Number(legacyBusMatch[1]);
+    }
+  } else if (rawType.toLowerCase() === 'bus') {
+    out.vehicleType = 'Bus';
+  }
+
+  const finalType = out.vehicleType !== undefined ? out.vehicleType : rawType;
+  if (finalType === 'Bus') {
+    const rawSeats = out.vehicleSeatingCapacity !== undefined ? out.vehicleSeatingCapacity : existing.vehicleSeatingCapacity;
+    if (rawSeats !== undefined && rawSeats !== null && rawSeats !== '') {
+      const n = Number(rawSeats);
+      if (!Number.isInteger(n) || n < 13 || n > 50) {
+        return { error: 'Bus seating capacity must be an integer between 13 and 50' };
+      }
+      out.vehicleSeatingCapacity = n;
+    } else if (payload.vehicleType === 'Bus' && out.vehicleSeatingCapacity === undefined) {
+      out.vehicleSeatingCapacity = null;
+    }
+  } else if (payload.vehicleType !== undefined) {
+    // Non-bus cab type clears Bus seaters
+    out.vehicleSeatingCapacity = null;
+  }
+
+  if (payload.packageRate !== undefined) {
+    out.packageRate = String(payload.packageRate || '').trim();
+    const parsed = parseFlexibleRateString(out.packageRate);
+    if (parsed) {
+      const mergedBase = {
+        ...(existing.packageRates || {}),
+        ...(payload.packageRates || {})
+      };
+      // If switching a PER_KM template (e.g. OUTSTATION) to a flat/fixed rupee quote, don't carry old perKmRate into extra KMs
+      if (mergedBase.pricingMode === 'PER_KM' && parsed.pricingMode === 'FIXED_PLUS_EXTRAS') {
+        mergedBase.perKmRate = 0;
+        mergedBase.baseHours = 0;
+        mergedBase.baseKms = 0;
+        mergedBase.extraHourRate = 0;
+      }
+      out.packageRates = {
+        ...mergedBase,
+        ...parsed
+      };
+    }
+  }
+
+  if (payload.vendorRate !== undefined) {
+    out.vendorRate = String(payload.vendorRate || '').trim();
+    const parsedV = parseFlexibleRateString(out.vendorRate);
+    if (parsedV) {
+      if (parsedV.pricingMode === 'PER_KM') {
+        if (payload.vendorKmRate === undefined) out.vendorKmRate = parsedV.perKmRate;
+        if (payload.vendorFixRate === undefined) out.vendorFixRate = 0;
+      } else if (parsedV.basePackageRate !== undefined) {
+        if (payload.vendorFixRate === undefined) out.vendorFixRate = parsedV.basePackageRate;
+      }
+    }
+  }
+
+  return { data: out };
+}
+
 /**
  * @route   POST /api/aggregator/bookings
  * @desc    Create new booking (supports partial WhatsApp/phone details, auto status)
@@ -2933,7 +3114,11 @@ router.get('/bookings/:id', protect, async (req, res) => {
  */
 router.post('/bookings', protect, async (req, res) => {
   try {
-    const payload = req.body;
+    const normRes = normalizeBookingVehicleAndRate(req.body || {});
+    if (normRes.error) {
+      return res.status(400).json({ success: false, message: normRes.error });
+    }
+    const payload = normRes.data;
     delete payload._id;
 
     // Sequence allocation
@@ -2960,6 +3145,7 @@ router.post('/bookings', protect, async (req, res) => {
     }
 
     const username = req.admin ? (req.admin.username || 'admin') : 'admin';
+    const userRole = req.admin ? String(req.admin.role || 'ADMIN').toUpperCase() : 'ADMIN';
 
     const bookingData = {
       ...payload,
@@ -2968,6 +3154,7 @@ router.post('/bookings', protect, async (req, res) => {
       status: computedStatus,
       isManualStatus,
       createdBy: username,
+      createdByRole: userRole,
       updatedBy: username,
       createdAt: new Date(),
       updatedAt: new Date()
@@ -2993,7 +3180,18 @@ router.post('/bookings', protect, async (req, res) => {
         entityType: 'BOOKING',
         entityId: newB._id,
         entityName: `Booking #${bookingNo} (${newB.clientName || 'Partial'})`,
-        details: { status: newB.status, guest: newB.guestName, vehicle: newB.vehicleNumber, warnings }
+        details: {
+          status: newB.status,
+          guest: newB.guestName,
+          vehicleType: newB.vehicleType,
+          vehicleSeatingCapacity: newB.vehicleSeatingCapacity,
+          packageType: newB.packageType,
+          packageRate: newB.packageRate,
+          vendorPackage: newB.vendorPackage,
+          vendorRate: newB.vendorRate,
+          vehicle: newB.vehicleNumber,
+          warnings
+        }
       });
 
       return res.status(201).json({
@@ -3013,7 +3211,18 @@ router.post('/bookings', protect, async (req, res) => {
       entityType: 'BOOKING',
       entityId: newBooking._id,
       entityName: `Booking #${bookingNo} (${newBooking.clientName || 'Partial'})`,
-      details: { status: newBooking.status, guest: newBooking.guestName, vehicle: newBooking.vehicleNumber, warnings }
+      details: {
+        status: newBooking.status,
+        guest: newBooking.guestName,
+        vehicleType: newBooking.vehicleType,
+        vehicleSeatingCapacity: newBooking.vehicleSeatingCapacity,
+        packageType: newBooking.packageType,
+        packageRate: newBooking.packageRate,
+        vendorPackage: newBooking.vendorPackage,
+        vendorRate: newBooking.vendorRate,
+        vehicle: newBooking.vehicleNumber,
+        warnings
+      }
     });
 
     res.status(201).json({
@@ -3038,9 +3247,37 @@ router.put('/bookings/:id', protect, async (req, res) => {
     if (!req.params.id || req.params.id === 'AUTO') {
       return res.status(400).json({ success: false, message: 'Invalid booking ID "AUTO". Use POST /api/aggregator/bookings to create a new booking.' });
     }
-    const payload = req.body;
-    delete payload._id;
+    const rawBody = { ...(req.body || {}) };
+    delete rawBody._id;
     const username = req.admin ? (req.admin.username || 'admin') : 'admin';
+
+    const buildRateAuditDiff = (beforeObj, afterObj) => {
+      const fields = ['vehicleType', 'vehicleSeatingCapacity', 'packageType', 'packageRate', 'vendorPackage', 'vendorRate', 'vendorFixRate', 'vendorKmRate'];
+      const oldValues = {};
+      const newValues = {};
+      let rateChanged = false;
+      fields.forEach(f => {
+        const a = beforeObj[f] ?? null;
+        const bVal = afterObj[f] ?? null;
+        if (String(a ?? '') !== String(bVal ?? '')) {
+          oldValues[f] = a;
+          newValues[f] = bVal;
+          if (['packageRate', 'packageType', 'vendorRate', 'vendorPackage', 'vendorFixRate', 'vendorKmRate'].includes(f)) {
+            rateChanged = true;
+          }
+        }
+      });
+      const br = beforeObj.packageRates || {};
+      const ar = afterObj.packageRates || {};
+      ['pricingMode', 'basePackageRate', 'perKmRate', 'baseHours', 'baseKms', 'extraHourRate'].forEach(k => {
+        if (String(br[k] ?? '') !== String(ar[k] ?? '')) {
+          oldValues[`packageRates.${k}`] = br[k] ?? null;
+          newValues[`packageRates.${k}`] = ar[k] ?? null;
+          rateChanged = true;
+        }
+      });
+      return { hasAny: Object.keys(newValues).length > 0, rateChanged, oldValues, newValues };
+    };
 
     if (!isDb()) {
       const rawId = String(req.params.id).replace('mock_bk_', '');
@@ -3053,12 +3290,31 @@ router.put('/bookings/:id', protect, async (req, res) => {
       );
       if (!b) return res.status(404).json({ success: false, message: 'Booking not found' });
 
+      const normRes = normalizeBookingVehicleAndRate(rawBody, b);
+      if (normRes.error) {
+        return res.status(400).json({ success: false, message: normRes.error });
+      }
+      const payload = normRes.data;
+
       // Guard: Do not allow assigning Pending Verification / Rejected / Inactive registered drivers
       const candidateBooking = { ...b, ...payload };
       const assignErr = await validateDriverAssignable(candidateBooking);
       if (assignErr) {
         return res.status(400).json({ success: false, message: assignErr });
       }
+
+      const beforeSnapshot = {
+        vehicleType: b.vehicleType,
+        vehicleSeatingCapacity: b.vehicleSeatingCapacity,
+        packageType: b.packageType,
+        packageRate: b.packageRate,
+        packageRates: b.packageRates ? { ...b.packageRates } : {},
+        vendorPackage: b.vendorPackage,
+        vendorRate: b.vendorRate,
+        vendorFixRate: b.vendorFixRate,
+        vendorKmRate: b.vendorKmRate
+      };
+      const beforeFullSnap = captureBookingDiffSnapshot(b);
 
       // Apply changes
       Object.assign(b, payload);
@@ -3080,6 +3336,31 @@ router.put('/bookings/:id', protect, async (req, res) => {
       }
 
       const warnings = await checkBookingWarnings(b, b._id);
+      const editDiff = buildRateAuditDiff(beforeSnapshot, b);
+
+      // Track field-level Before/After edits if booking was previously reverted
+      const userRole = req.admin ? String(req.admin.role || 'ADMIN').toUpperCase() : 'ADMIN';
+      if (b.has_been_reverted) {
+        const postRevertDiffs = computePostRevertDiffs(beforeFullSnap, b, username, userRole);
+        if (postRevertDiffs.length > 0) {
+          if (!Array.isArray(b.revertHistory)) b.revertHistory = [];
+          const lastRev = b.revertHistory[b.revertHistory.length - 1];
+          if (lastRev) {
+            if (!Array.isArray(lastRev.postRevertEdits)) lastRev.postRevertEdits = [];
+            lastRev.postRevertEdits.push(...postRevertDiffs);
+          }
+          await logAudit({
+            req,
+            action: 'POST_REVERT_EDIT',
+            action_type: 'POST_REVERT_EDIT',
+            entityType: 'BOOKING',
+            entityId: b.dutySlipNo || b.bookingNo || b._id,
+            entityName: `Booking #${b.bookingNo} (${b.clientName})`,
+            summary: `Post-revert edit on #${b.bookingNo}: ${postRevertDiffs.map(d => `${d.label}: ${d.oldValue} → ${d.newValue}`).join(', ')}`,
+            details: { bookingNo: b.bookingNo, revertCount: b.revert_count, diffs: postRevertDiffs }
+          });
+        }
+      }
 
       await logAudit({
         req,
@@ -3087,8 +3368,26 @@ router.put('/bookings/:id', protect, async (req, res) => {
         entityType: 'BOOKING',
         entityId: b._id,
         entityName: `Booking #${b.bookingNo} (${b.clientName})`,
-        details: { status: b.status, vehicle: b.vehicleNumber, driver: b.driverName, warnings }
+        details: {
+          status: b.status,
+          vehicle: b.vehicleNumber,
+          driver: b.driverName,
+          changes: editDiff.hasAny ? { oldValues: editDiff.oldValues, newValues: editDiff.newValues } : undefined,
+          warnings
+        }
       });
+
+      if (editDiff.rateChanged) {
+        await logAudit({
+          req,
+          action: 'UPDATE_BOOKING_RATES',
+          entityType: 'BOOKING',
+          entityId: b._id,
+          entityName: `Booking #${b.bookingNo} (${b.clientName})`,
+          summary: `Updated booking package/rate for #${b.bookingNo}: ${b.packageType || ''} (${b.packageRate || ''})`,
+          details: { oldValues: editDiff.oldValues, newValues: editDiff.newValues }
+        });
+      }
 
       return res.json({
         success: true,
@@ -3101,11 +3400,31 @@ router.put('/bookings/:id', protect, async (req, res) => {
     const booking = await findBookingDoc(req.params.id);
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
 
-    const candidateBooking = { ...booking.toObject(), ...payload };
+    const bookingObj = booking.toObject();
+    const normRes = normalizeBookingVehicleAndRate(rawBody, bookingObj);
+    if (normRes.error) {
+      return res.status(400).json({ success: false, message: normRes.error });
+    }
+    const payload = normRes.data;
+
+    const candidateBooking = { ...bookingObj, ...payload };
     const assignErr = await validateDriverAssignable(candidateBooking);
     if (assignErr) {
       return res.status(400).json({ success: false, message: assignErr });
     }
+
+    const beforeSnapshot = {
+      vehicleType: booking.vehicleType,
+      vehicleSeatingCapacity: booking.vehicleSeatingCapacity,
+      packageType: booking.packageType,
+      packageRate: booking.packageRate,
+      packageRates: booking.packageRates && booking.packageRates.toObject ? booking.packageRates.toObject() : { ...(booking.packageRates || {}) },
+      vendorPackage: booking.vendorPackage,
+      vendorRate: booking.vendorRate,
+      vendorFixRate: booking.vendorFixRate,
+      vendorKmRate: booking.vendorKmRate
+    };
+    const beforeFullSnap = captureBookingDiffSnapshot(bookingObj);
 
     Object.assign(booking, payload);
     booking.updatedBy = username;
@@ -3123,8 +3442,36 @@ router.put('/bookings/:id', protect, async (req, res) => {
       booking.isManualStatus = false;
     }
 
+    const userRole = req.admin ? String(req.admin.role || 'ADMIN').toUpperCase() : 'ADMIN';
+    let postRevertDiffs = [];
+    if (booking.has_been_reverted) {
+      postRevertDiffs = computePostRevertDiffs(beforeFullSnap, booking.toObject(), username, userRole);
+      if (postRevertDiffs.length > 0) {
+        if (!Array.isArray(booking.revertHistory)) booking.revertHistory = [];
+        const lastRev = booking.revertHistory[booking.revertHistory.length - 1];
+        if (lastRev) {
+          if (!Array.isArray(lastRev.postRevertEdits)) lastRev.postRevertEdits = [];
+          lastRev.postRevertEdits.push(...postRevertDiffs);
+        }
+      }
+    }
+
     await booking.save();
     const warnings = await checkBookingWarnings(booking, booking._id);
+    const editDiff = buildRateAuditDiff(beforeSnapshot, booking.toObject());
+
+    if (postRevertDiffs.length > 0) {
+      await logAudit({
+        req,
+        action: 'POST_REVERT_EDIT',
+        action_type: 'POST_REVERT_EDIT',
+        entityType: 'BOOKING',
+        entityId: booking.dutySlipNo || booking.bookingNo || booking._id,
+        entityName: `Booking #${booking.bookingNo} (${booking.clientName})`,
+        summary: `Post-revert edit on #${booking.bookingNo}: ${postRevertDiffs.map(d => `${d.label}: ${d.oldValue} → ${d.newValue}`).join(', ')}`,
+        details: { bookingNo: booking.bookingNo, revertCount: booking.revert_count, diffs: postRevertDiffs }
+      });
+    }
 
     await logAudit({
       req,
@@ -3132,8 +3479,26 @@ router.put('/bookings/:id', protect, async (req, res) => {
       entityType: 'BOOKING',
       entityId: booking._id,
       entityName: `Booking #${booking.bookingNo} (${booking.clientName})`,
-      details: { status: booking.status, vehicle: booking.vehicleNumber, driver: booking.driverName, warnings }
+      details: {
+        status: booking.status,
+        vehicle: booking.vehicleNumber,
+        driver: booking.driverName,
+        changes: editDiff.hasAny ? { oldValues: editDiff.oldValues, newValues: editDiff.newValues } : undefined,
+        warnings
+      }
     });
+
+    if (editDiff.rateChanged) {
+      await logAudit({
+        req,
+        action: 'UPDATE_BOOKING_RATES',
+        entityType: 'BOOKING',
+        entityId: booking._id,
+        entityName: `Booking #${booking.bookingNo} (${booking.clientName})`,
+        summary: `Updated booking package/rate for #${booking.bookingNo}: ${booking.packageType || ''} (${booking.packageRate || ''})`,
+        details: { oldValues: editDiff.oldValues, newValues: editDiff.newValues }
+      });
+    }
 
     res.json({
       success: true,
@@ -3483,7 +3848,7 @@ router.post('/bookings/:id/close-duty', protect, async (req, res) => {
       booking = mockBookings.find(x => String(x._id) === String(req.params.id) || x.bookingNo === String(req.params.id) || x.dutySlipNo === String(req.params.id));
       if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
 
-      company = mockCompanies.find(c => String(c._id) === String(booking.clientId) || c.companyName === booking.clientName) || mockCompanies[0];
+      company = findMockCompany(booking.clientId, booking.clientName);
       brokerProfile = mockBrokerProfile;
     } else {
       booking = await findBookingDoc(req.params.id);
@@ -3505,42 +3870,105 @@ router.post('/bookings/:id/close-duty', protect, async (req, res) => {
       });
     }
 
-    // 1. Save duty close readings
-    const readings = {
-      garageOutKm: Number(garageOutKm || 0),
-      garageOutTime: garageOutTime || '',
-      reportingKm: Number(reportingKm || 0),
-      reportingTime: reportingTime || '',
-      releasingKm: Number(releasingKm || 0),
-      releasingTime: releasingTime || '',
-      garageInKm: Number(garageInKm || 0),
-      garageInTime: garageInTime || '',
-      totalKms: Number(totalKms || 0),
-      totalHours: Number(totalHours || 0),
-      totalDays: Number(totalDays || 1),
-      totalNights: Number(totalNights || 0),
-      driverAllowance: Number(driverAllowance || 0),
-      lateNightCharges: Number(lateNightCharges || 0),
-      permitCharges: Number(permitCharges || 0),
-      fuelSurcharge: Number(fuelSurcharge || 0),
-      tollCharges: Number(tollCharges || 0),
-      parkingCharges: Number(parkingCharges || 0),
-      guestSignatureConfirmed: Boolean(guestSignatureConfirmed)
-    };
+    const hasReadingFields = !req.body.skipReadings && [
+      garageOutKm, reportingKm, releasingKm, garageInKm,
+      totalKms, totalHours, totalDays, totalNights,
+      driverAllowance, lateNightCharges, permitCharges, fuelSurcharge, tollCharges, parkingCharges
+    ].some(v => v !== undefined);
 
-    booking.dutyCloseReadings = readings;
     booking.dutyClosed = true;
     booking.status = 'DR_DUTY_CLOSE';
     booking.updatedBy = username;
 
-    // 2. AUTO-GENERATE TAX INVOICE WITH EXACT SAME DUTY SLIP / BOOKING NUMBER
-    // e.g. Duty Slip 73425 -> Invoice No 73425
-    const invoiceData = calculateInvoiceForBooking(booking, company, brokerProfile);
-    booking.isInvoiced = true;
-    booking.invoiceDetails = invoiceData;
+    const nowTs = new Date();
+    const userRole = req.admin ? String(req.admin.role || 'ADMIN').toUpperCase() : 'ADMIN';
+    let readings = booking.dutyCloseReadings || {};
+    let invoiceData = null;
+    let postRecloseDiffs = [];
+
+    if (hasReadingFields) {
+      // 1. Save duty close readings (when supplied directly via API)
+      readings = {
+        garageOutKm: Number(garageOutKm || 0),
+        garageOutTime: garageOutTime || '',
+        reportingKm: Number(reportingKm || 0),
+        reportingTime: reportingTime || '',
+        releasingKm: Number(releasingKm || 0),
+        releasingTime: releasingTime || '',
+        garageInKm: Number(garageInKm || 0),
+        garageInTime: garageInTime || '',
+        totalKms: Number(totalKms || 0),
+        totalHours: Number(totalHours || 0),
+        totalDays: Number(totalDays || 1),
+        totalNights: Number(totalNights || 0),
+        driverAllowance: Number(driverAllowance || 0),
+        lateNightCharges: Number(lateNightCharges || 0),
+        permitCharges: Number(permitCharges || 0),
+        fuelSurcharge: Number(fuelSurcharge || 0),
+        tollCharges: Number(tollCharges || 0),
+        parkingCharges: Number(parkingCharges || 0),
+        guestSignatureConfirmed: Boolean(guestSignatureConfirmed)
+      };
+
+      booking.dutyCloseReadings = readings;
+
+      // 2. AUTO-GENERATE TAX INVOICE WITH EXACT SAME DUTY SLIP / BOOKING NUMBER
+      invoiceData = calculateInvoiceForBooking(booking, company, brokerProfile);
+      invoiceData.invoiceStatus = 'ACTIVE';
+      booking.isInvoiced = true;
+      booking.paymentStatus = booking.isPaid ? 'PAID' : 'INVOICED';
+      booking.invoiceDetails = invoiceData;
+
+      if (!booking.slipClosedBy) {
+        booking.slipClosedBy = username;
+        booking.slipClosedAt = nowTs;
+        booking.slipClosedInitialTotals = {
+          totalKms: readings.totalKms,
+          totalHours: readings.totalHours,
+          taxableAmount: invoiceData.taxableAmount,
+          grandTotal: invoiceData.grandTotal
+        };
+      }
+
+      if (booking.has_been_reverted && Array.isArray(booking.revertHistory) && booking.revertHistory.length > 0) {
+        const openRev = booking.revertHistory[booking.revertHistory.length - 1];
+        if (openRev && !openRev.reClosedAt) {
+          const baselineSnap = {
+            dutyCloseReadings: openRev.previousReadings || {},
+            ...(openRev.previousRateSnapshot || {}),
+            invoiceTotal: Number(openRev.previousInvoiceTotal || 0)
+          };
+          const cycleDiffs = computePostRevertDiffs(baselineSnap, booking.toObject ? booking.toObject() : booking, username, userRole, invoiceData.grandTotal);
+          if (!Array.isArray(openRev.postRevertEdits)) openRev.postRevertEdits = [];
+          const existingFields = new Set(openRev.postRevertEdits.map(e => `${e.field}|${e.oldValue}|${e.newValue}`));
+          cycleDiffs.forEach(d => {
+            const sig = `${d.field}|${d.oldValue}|${d.newValue}`;
+            if (!existingFields.has(sig)) openRev.postRevertEdits.push(d);
+          });
+          openRev.reClosedBy = username;
+          openRev.reClosedAt = nowTs;
+          openRev.reClosedInvoiceTotal = invoiceData.grandTotal;
+          postRecloseDiffs = openRev.postRevertEdits;
+        }
+      }
+    } else {
+      // Duty closure without readings: leave all Billing reading fields empty & send to Billing queue
+      if (guestSignatureConfirmed !== undefined) {
+        booking.dutyCloseReadings = {
+          ...(booking.dutyCloseReadings && booking.dutyCloseReadings.toObject ? booking.dutyCloseReadings.toObject() : (booking.dutyCloseReadings || {})),
+          guestSignatureConfirmed: Boolean(guestSignatureConfirmed)
+        };
+      }
+      booking.isInvoiced = false;
+      booking.paymentStatus = booking.isPaid ? 'PAID' : 'PENDING';
+      if (!booking.slipClosedBy) {
+        booking.slipClosedBy = username;
+        booking.slipClosedAt = nowTs;
+      }
+    }
 
     if (!isDb()) {
-      booking.updatedAt = new Date();
+      booking.updatedAt = nowTs;
 
       await logAudit({
         req,
@@ -3549,23 +3977,42 @@ router.post('/bookings/:id/close-duty', protect, async (req, res) => {
         entityType: 'BOOKING',
         entityId: booking._id,
         entityName: `Duty Slip #${booking.dutySlipNo}`,
-        details: { totalKms: readings.totalKms, totalHours: readings.totalHours, invoiceNo: invoiceData.invoiceNo, grandTotal: invoiceData.grandTotal }
+        details: invoiceData
+          ? { totalKms: readings.totalKms, totalHours: readings.totalHours, invoiceNo: invoiceData.invoiceNo, grandTotal: invoiceData.grandTotal }
+          : { handedToBilling: true }
       });
 
-      await logAudit({
-        req,
-        action: 'GENERATE_INVOICE',
-        entityType: 'INVOICE',
-        entityId: invoiceData.invoiceNo,
-        entityName: `Invoice #${invoiceData.invoiceNo} for ${company.companyName || booking.clientName}`,
-        details: { grandTotal: invoiceData.grandTotal, taxableAmount: invoiceData.taxableAmount }
-      });
+      if (invoiceData) {
+        await logAudit({
+          req,
+          action: 'GENERATE_INVOICE',
+          entityType: 'INVOICE',
+          entityId: invoiceData.invoiceNo,
+          entityName: `Invoice #${invoiceData.invoiceNo} for ${company.companyName || booking.clientName}`,
+          details: { grandTotal: invoiceData.grandTotal, taxableAmount: invoiceData.taxableAmount }
+        });
+      }
+
+      if (postRecloseDiffs.length > 0 && invoiceData) {
+        await logAudit({
+          req,
+          action: 'POST_REVERT_RECLOSE',
+          action_type: 'POST_REVERT_RECLOSE',
+          entityType: 'BOOKING',
+          entityId: booking.dutySlipNo || booking.bookingNo || booking._id,
+          entityName: `Booking #${booking.bookingNo} Re-Closed`,
+          summary: `Post-revert re-close on #${booking.bookingNo} (${postRecloseDiffs.length} field change(s), New Total: ₹${invoiceData.grandTotal})`,
+          details: { bookingNo: booking.bookingNo, revertCount: booking.revert_count, diffs: postRecloseDiffs, reClosedInvoiceTotal: invoiceData.grandTotal }
+        });
+      }
 
       return res.json({
         success: true,
-        message: `Duty #${booking.dutySlipNo} closed and Invoice #${invoiceData.invoiceNo} generated successfully!`,
+        message: invoiceData
+          ? `Duty #${booking.dutySlipNo} closed and Invoice #${invoiceData.invoiceNo} generated successfully!`
+          : `Duty #${booking.dutySlipNo} closed and sent to Billing to enter readings & generate invoice.`,
         data: booking,
-        invoice: invoiceData
+        ...(invoiceData ? { invoice: invoiceData } : {})
       });
     }
 
@@ -3578,23 +4025,42 @@ router.post('/bookings/:id/close-duty', protect, async (req, res) => {
       entityType: 'BOOKING',
       entityId: booking._id,
       entityName: `Duty Slip #${booking.dutySlipNo}`,
-      details: { totalKms: readings.totalKms, totalHours: readings.totalHours, invoiceNo: invoiceData.invoiceNo, grandTotal: invoiceData.grandTotal }
+      details: invoiceData
+        ? { totalKms: readings.totalKms, totalHours: readings.totalHours, invoiceNo: invoiceData.invoiceNo, grandTotal: invoiceData.grandTotal }
+        : { handedToBilling: true }
     });
 
-    await logAudit({
-      req,
-      action: 'GENERATE_INVOICE',
-      entityType: 'INVOICE',
-      entityId: invoiceData.invoiceNo,
-      entityName: `Invoice #${invoiceData.invoiceNo} for ${company.companyName || booking.clientName}`,
-      details: { grandTotal: invoiceData.grandTotal, taxableAmount: invoiceData.taxableAmount }
-    });
+    if (invoiceData) {
+      await logAudit({
+        req,
+        action: 'GENERATE_INVOICE',
+        entityType: 'INVOICE',
+        entityId: invoiceData.invoiceNo,
+        entityName: `Invoice #${invoiceData.invoiceNo} for ${company.companyName || booking.clientName}`,
+        details: { grandTotal: invoiceData.grandTotal, taxableAmount: invoiceData.taxableAmount }
+      });
+    }
+
+    if (postRecloseDiffs.length > 0 && invoiceData) {
+      await logAudit({
+        req,
+        action: 'POST_REVERT_RECLOSE',
+        action_type: 'POST_REVERT_RECLOSE',
+        entityType: 'BOOKING',
+        entityId: booking.dutySlipNo || booking.bookingNo || booking._id,
+        entityName: `Booking #${booking.bookingNo} Re-Closed`,
+        summary: `Post-revert re-close on #${booking.bookingNo} (${postRecloseDiffs.length} field change(s), New Total: ₹${invoiceData.grandTotal})`,
+        details: { bookingNo: booking.bookingNo, revertCount: booking.revert_count, diffs: postRecloseDiffs, reClosedInvoiceTotal: invoiceData.grandTotal }
+      });
+    }
 
     res.json({
       success: true,
-      message: `Duty #${booking.dutySlipNo} closed and Invoice #${invoiceData.invoiceNo} generated successfully!`,
+      message: invoiceData
+        ? `Duty #${booking.dutySlipNo} closed and Invoice #${invoiceData.invoiceNo} generated successfully!`
+        : `Duty #${booking.dutySlipNo} closed and sent to Billing to enter readings & generate invoice.`,
       data: booking,
-      invoice: invoiceData
+      ...(invoiceData ? { invoice: invoiceData } : {})
     });
   } catch (err) {
     console.error('Error closing duty and generating invoice:', err);
@@ -3616,7 +4082,7 @@ router.get('/bookings/:id/invoice', protect, async (req, res) => {
     if (!isDb()) {
       booking = mockBookings.find(x => String(x._id) === String(req.params.id) || x.bookingNo === String(req.params.id) || x.dutySlipNo === String(req.params.id));
       if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
-      company = mockCompanies.find(c => String(c._id) === String(booking.clientId) || c.companyName === booking.clientName) || mockCompanies[0];
+      company = findMockCompany(booking.clientId, booking.clientName);
       brokerProfile = mockBrokerProfile;
     } else {
       booking = await findBookingDoc(req.params.id);
@@ -3711,7 +4177,7 @@ router.post('/bookings/:id/generate-invoice', protect, async (req, res) => {
     if (!isDb()) {
       booking = mockBookings.find(x => String(x._id) === String(req.params.id) || x.bookingNo === String(req.params.id) || x.dutySlipNo === String(req.params.id));
       if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
-      company = mockCompanies.find(c => String(c._id) === String(booking.clientId) || c.companyName === booking.clientName) || mockCompanies[0];
+      company = findMockCompany(booking.clientId, booking.clientName);
       brokerProfile = mockBrokerProfile;
     } else {
       booking = await findBookingDoc(req.params.id);
@@ -3724,15 +4190,56 @@ router.post('/bookings/:id/generate-invoice', protect, async (req, res) => {
     if (!brokerProfile) brokerProfile = {};
 
     // Allow updating readings if passed in body
+    const userRole = req.admin ? String(req.admin.role || 'ADMIN').toUpperCase() : 'ADMIN';
+    const beforeGenSnap = captureBookingDiffSnapshot(booking.toObject ? booking.toObject() : booking);
     if (req.body.dutyCloseReadings) {
       booking.dutyCloseReadings = Object.assign(booking.dutyCloseReadings || {}, req.body.dutyCloseReadings);
     }
 
     const invoiceData = calculateInvoiceForBooking(booking, company, brokerProfile);
+    invoiceData.invoiceStatus = 'ACTIVE';
     booking.isInvoiced = true;
+    booking.paymentStatus = booking.isPaid ? 'PAID' : 'INVOICED';
     booking.invoiceDetails = invoiceData;
     booking.updatedBy = username;
     booking.updatedAt = new Date();
+
+    if (!booking.slipClosedBy || !booking.slipClosedInitialTotals) {
+      if (!booking.slipClosedBy) booking.slipClosedBy = username;
+      if (!booking.slipClosedAt) booking.slipClosedAt = new Date();
+      const rd = booking.dutyCloseReadings || {};
+      booking.slipClosedInitialTotals = {
+        totalKms: Number(rd.totalKms || 0),
+        totalHours: Number(rd.totalHours || 0),
+        taxableAmount: invoiceData.taxableAmount,
+        grandTotal: invoiceData.grandTotal
+      };
+    }
+
+    if (booking.has_been_reverted && Array.isArray(booking.revertHistory) && booking.revertHistory.length > 0) {
+      const lastRev = booking.revertHistory[booking.revertHistory.length - 1];
+      if (lastRev) {
+        const baselineSnap = !lastRev.reClosedAt
+          ? {
+              dutyCloseReadings: lastRev.previousReadings || {},
+              ...(lastRev.previousRateSnapshot || {}),
+              invoiceTotal: Number(lastRev.previousInvoiceTotal || 0)
+            }
+          : beforeGenSnap;
+        const postGenDiffs = computePostRevertDiffs(baselineSnap, booking.toObject ? booking.toObject() : booking, username, userRole, invoiceData.grandTotal);
+        if (!Array.isArray(lastRev.postRevertEdits)) lastRev.postRevertEdits = [];
+        const seenSigs = new Set(lastRev.postRevertEdits.map(e => `${e.field}|${e.oldValue}|${e.newValue}`));
+        postGenDiffs.forEach(d => {
+          const sig = `${d.field}|${d.oldValue}|${d.newValue}`;
+          if (!seenSigs.has(sig)) lastRev.postRevertEdits.push(d);
+        });
+        if (!lastRev.reClosedAt) {
+          lastRev.reClosedBy = username;
+          lastRev.reClosedAt = new Date();
+        }
+        lastRev.reClosedInvoiceTotal = invoiceData.grandTotal;
+      }
+    }
 
     if (isDb()) {
       await booking.save();
@@ -3813,6 +4320,232 @@ router.post('/bookings/:id/record-payment', protect, async (req, res) => {
     });
   } catch (err) {
     console.error('Error recording payment:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * @route   POST /api/aggregator/bookings/:id/revert
+ * @desc    Controlled Revert Duty Slip / Billing back to Slip Pending with accountability & voiding
+ * @access  Protected (Ready-to-invoice: Admin & Dispatcher; Already-Invoiced: Admin only; Paid: Locked)
+ */
+router.post('/bookings/:id/revert', protect, async (req, res) => {
+  try {
+    const username = req.admin ? (req.admin.username || 'admin') : 'admin';
+    const userRole = req.admin ? String(req.admin.role || 'ADMIN').toUpperCase() : 'ADMIN';
+    const cleanReason = String((req.body && (req.body.revertReason || req.body.reason)) || '').trim();
+
+    if (cleanReason.length < 10) {
+      return res.status(400).json({
+        success: false,
+        message: 'Revert reason is mandatory and must be at least 10 characters long.'
+      });
+    }
+
+    let booking = null;
+    if (!isDb()) {
+      booking = mockBookings.find(x =>
+        String(x._id) === String(req.params.id) ||
+        String(x.bookingNo) === String(req.params.id) ||
+        String(x.dutySlipNo) === String(req.params.id)
+      );
+    } else {
+      booking = await findBookingDoc(req.params.id);
+    }
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+
+    // 1. Paid bookings are completely locked
+    if (booking.isPaid || booking.paymentStatus === 'PAID') {
+      return res.status(400).json({
+        success: false,
+        message: 'Paid bookings are completely locked and cannot be reverted.'
+      });
+    }
+
+    // 2. Must currently be closed ('Ready to invoice') or 'Invoiced'
+    const isCurrentlyInvoiced = Boolean(booking.isInvoiced || booking.paymentStatus === 'INVOICED');
+    const isCurrentlyClosed = Boolean(booking.dutyClosed || booking.status === 'DR_DUTY_CLOSE' || isCurrentlyInvoiced);
+    if (!isCurrentlyClosed) {
+      return res.status(400).json({
+        success: false,
+        message: 'Only closed (Ready to invoice) or Invoiced bookings can be reverted to Slip pending.'
+      });
+    }
+
+    // 3. Invoiced bookings can ONLY be reverted by Admin
+    if (isCurrentlyInvoiced && userRole !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        message: 'Restricted: Only Admin users can revert an already-invoiced booking.'
+      });
+    }
+
+    const now = new Date();
+    const rawSnap = captureBookingDiffSnapshot(booking.toObject ? booking.toObject() : booking);
+    const revertedFromStage = isCurrentlyInvoiced ? 'INVOICED' : 'READY_TO_INVOICE';
+    let voidedInvoiceNo = '';
+
+    // Mark unpaid / draft invoice as VOIDED_REVERTED rather than deleting
+    if (isCurrentlyInvoiced) {
+      if (!Array.isArray(booking.voidedInvoices)) booking.voidedInvoices = [];
+      const invDet = booking.invoiceDetails && booking.invoiceDetails.toObject ? booking.invoiceDetails.toObject() : (booking.invoiceDetails || {});
+      voidedInvoiceNo = String(invDet.invoiceNo || booking.dutySlipNo || booking.bookingNo || '');
+      booking.voidedInvoices.push({
+        invoiceNo: voidedInvoiceNo,
+        invoiceDate: invDet.invoiceDate || now,
+        taxableAmount: Number(invDet.taxableAmount || 0),
+        grandTotal: Number(invDet.grandTotal || 0),
+        invoiceStatus: 'VOIDED_REVERTED',
+        voidedAt: now,
+        voidedBy: username,
+        voidedByRole: userRole,
+        voidReason: cleanReason,
+        lineItems: Array.isArray(invDet.lineItems) ? [...invDet.lineItems] : []
+      });
+      if (!booking.invoiceDetails) booking.invoiceDetails = {};
+      booking.invoiceDetails.invoiceStatus = 'VOIDED_REVERTED';
+      booking.isInvoiced = false;
+      booking.paymentStatus = 'PENDING';
+    }
+
+    // Ensure initial close metadata exists if booking was created directly closed
+    if (!booking.slipClosedBy) {
+      booking.slipClosedBy = booking.updatedBy || booking.createdBy || 'staff';
+      booking.slipClosedAt = booking.updatedAt || now;
+      const rd = booking.dutyCloseReadings || {};
+      booking.slipClosedInitialTotals = {
+        totalKms: Number(rd.totalKms || 0),
+        totalHours: Number(rd.totalHours || 0),
+        taxableAmount: Number((booking.invoiceDetails && booking.invoiceDetails.taxableAmount) || 0),
+        grandTotal: Number((booking.invoiceDetails && booking.invoiceDetails.grandTotal) || 0)
+      };
+    }
+
+    // Transition back to Slip pending (DR_DUTY_START with dutyClosed = false)
+    booking.dutyClosed = false;
+    booking.dutyStarted = true;
+    booking.status = 'DR_DUTY_START';
+    booking.isManualStatus = false;
+
+    const nextRevertCount = Number(booking.revert_count || 0) + 1;
+    booking.revert_count = nextRevertCount;
+    booking.has_been_reverted = true;
+    booking.lastRevertReason = cleanReason;
+    booking.lastRevertedBy = username;
+    booking.lastRevertedByRole = userRole;
+    booking.lastRevertedAt = now;
+    booking.updatedBy = username;
+    booking.updatedAt = now;
+
+    if (!Array.isArray(booking.revertHistory)) booking.revertHistory = [];
+    booking.revertHistory.push({
+      revertNumber: nextRevertCount,
+      revertedFromStage,
+      revertedBy: username,
+      revertedByRole: userRole,
+      revertedAt: now,
+      revertReason: cleanReason,
+      previousReadings: rawSnap.dutyCloseReadings,
+      previousRateSnapshot: {
+        vehicleType: rawSnap.vehicleType,
+        vehicleSeatingCapacity: rawSnap.vehicleSeatingCapacity,
+        packageType: rawSnap.packageType,
+        packageRate: rawSnap.packageRate,
+        vendorPackage: rawSnap.vendorPackage,
+        vendorRate: rawSnap.vendorRate,
+        vendorFixRate: rawSnap.vendorFixRate,
+        vendorKmRate: rawSnap.vendorKmRate
+      },
+      previousInvoiceTotal: rawSnap.invoiceTotal,
+      postRevertEdits: []
+    });
+
+    if (isDb()) {
+      await booking.save();
+    }
+
+    await logAudit({
+      req,
+      action: 'REVERT_BOOKING',
+      action_type: 'BOOKING_REVERTED',
+      entityType: 'BOOKING',
+      entityId: booking.dutySlipNo || booking.bookingNo || booking._id,
+      entityName: `Duty Slip #${booking.dutySlipNo || booking.bookingNo} (${booking.clientName || 'Client'})`,
+      summary: `Reverted #${booking.bookingNo} from ${revertedFromStage} to Slip Pending (x${nextRevertCount})${voidedInvoiceNo ? ` — Voided Invoice #${voidedInvoiceNo}` : ''}: "${cleanReason}"`,
+      details: {
+        bookingNo: booking.bookingNo,
+        revertedFromStage,
+        revertCount: nextRevertCount,
+        revertReason: cleanReason,
+        voidedInvoiceNo: voidedInvoiceNo || undefined,
+        createdBy: booking.createdBy,
+        slipClosedBy: booking.slipClosedBy,
+        previousInvoiceTotal: rawSnap.invoiceTotal
+      }
+    });
+
+    res.json({
+      success: true,
+      message: `Booking #${booking.dutySlipNo || booking.bookingNo} reverted to Slip Pending (Reverted x${nextRevertCount})${voidedInvoiceNo ? ` — Invoice #${voidedInvoiceNo} marked Voided/Reverted` : ''}`,
+      data: booking
+    });
+  } catch (err) {
+    console.error('Error reverting booking:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * @route   GET /api/aggregator/reverted-bookings
+ * @desc    Admin-only Reverted Bookings / Mistakes Accountability Log with full Before/After diffs
+ * @access  Admin Only
+ */
+router.get('/reverted-bookings', protect, requireAdmin, async (req, res) => {
+  try {
+    const { createdBy, revertedBy, search } = req.query || {};
+    let list = [];
+    if (!isDb()) {
+      list = mockBookings.filter(b => b.has_been_reverted || Number(b.revert_count || 0) > 0);
+    } else {
+      list = await AggregatorBooking.find({
+        $or: [{ has_been_reverted: true }, { revert_count: { $gt: 0 } }]
+      }).sort({ lastRevertedAt: -1, updatedAt: -1 }).lean();
+    }
+
+    if (createdBy) {
+      const cLower = String(createdBy).trim().toLowerCase();
+      list = list.filter(b => String(b.createdBy || '').toLowerCase() === cLower);
+    }
+    if (revertedBy) {
+      const rLower = String(revertedBy).trim().toLowerCase();
+      list = list.filter(b =>
+        String(b.lastRevertedBy || '').toLowerCase() === rLower ||
+        (Array.isArray(b.revertHistory) && b.revertHistory.some(h => String(h.revertedBy || '').toLowerCase() === rLower))
+      );
+    }
+    if (search) {
+      const sLower = String(search).trim().toLowerCase();
+      list = list.filter(b => {
+        const hay = [
+          b.bookingNo,
+          b.dutySlipNo,
+          b.clientName,
+          b.guestName,
+          b.lastRevertReason,
+          b.createdBy,
+          b.lastRevertedBy
+        ].filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(sLower);
+      });
+    }
+
+    list.sort((a, b) => new Date(b.lastRevertedAt || b.updatedAt || 0) - new Date(a.lastRevertedAt || a.updatedAt || 0));
+    res.json({ success: true, count: list.length, data: list });
+  } catch (err) {
+    console.error('Error fetching reverted bookings log:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 });
@@ -4059,7 +4792,11 @@ router.get('/vendor-payouts', protect, async (req, res) => {
       const vKey = matchedVendor ? String(matchedVendor._id) : `name:${b.vendorName || 'Ad-hoc'}`;
       const vName = matchedVendor ? matchedVendor.vendorName : (b.vendorName || 'Ad-hoc Vendor');
 
-      const grossRate = Number(b.vendorFixRate || 0);
+      const parsedVendorText = b.vendorRate ? parseFlexibleRateString(b.vendorRate) : null;
+      const fixRate = Number(b.vendorFixRate || (parsedVendorText && parsedVendorText.basePackageRate) || 0);
+      const kmRate = Number(b.vendorKmRate || (parsedVendorText && parsedVendorText.perKmRate) || 0);
+      const totalKms = Number((b.dutyCloseReadings && b.dutyCloseReadings.totalKms) || 0);
+      const grossRate = fixRate > 0 ? fixRate : (kmRate > 0 && totalKms > 0 ? kmRate * totalKms : 0);
       const penalty = Number(b.vendorPenalty || 0);
       const cashGiven = Number(b.cashToVendor || 0);
       const netPayable = Math.max(0, grossRate - penalty - cashGiven);
@@ -4075,6 +4812,9 @@ router.get('/vendor-payouts', protect, async (req, res) => {
         status: b.status,
         vendorId: matchedVendor ? matchedVendor._id : (b.vendorId || ''),
         vendorName: vName,
+        vendorPackage: b.vendorPackage || '',
+        vendorRate: b.vendorRate || '',
+        vendorKmRate: kmRate,
         is_in_house: isInHouse,
         grossRate,
         penalty,
@@ -4143,6 +4883,253 @@ router.get('/vendor-payouts', protect, async (req, res) => {
     });
   } catch (err) {
     console.error('Error computing vendor payouts:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// =========================================================================
+// 8. BOOKING PACKAGES & DEFAULT RATES (ACCESSIBLE TO DISPATCHER & ADMIN)
+// =========================================================================
+
+let defaultPackagesSeeded = false;
+
+async function ensureDefaultPackagesSeeded() {
+  if (!isDb() || defaultPackagesSeeded) return;
+  defaultPackagesSeeded = true;
+  const count = await AggregatorPackage.countDocuments();
+  if (count === 0) {
+    const docs = mockAggregatorPackages.map(p => {
+      const copy = { ...p };
+      delete copy._id;
+      return copy;
+    });
+    await AggregatorPackage.insertMany(docs);
+  }
+}
+
+router.get('/packages', protect, async (req, res) => {
+  try {
+    let list = [];
+    if (!isDb()) {
+      list = mockAggregatorPackages.filter(p => p.status !== false);
+    } else {
+      await ensureDefaultPackagesSeeded();
+      list = await AggregatorPackage.find({ status: { $ne: false } }).sort({ isDefault: -1, createdAt: 1 }).lean();
+    }
+    res.json({ success: true, count: list.length, data: list });
+  } catch (err) {
+    console.error('Error fetching aggregator packages:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/packages', protect, async (req, res) => {
+  try {
+    const {
+      packageName,
+      defaultRateText = '',
+      description = ''
+    } = req.body || {};
+
+    const cleanName = String(packageName || '').trim();
+    if (!cleanName) {
+      return res.status(400).json({ success: false, message: 'Package name is required' });
+    }
+
+    const rateText = String(defaultRateText || '').trim();
+    const parsed = parseFlexibleRateString(rateText) || {};
+    const pricingMode = parsed.pricingMode || (req.body.pricingMode === 'PER_KM' ? 'PER_KM' : 'FIXED_PLUS_EXTRAS');
+    const perKmRate = parsed.perKmRate !== undefined ? parsed.perKmRate : Math.max(0, Number(req.body.perKmRate) || 0);
+    const basePackageRate = parsed.basePackageRate !== undefined ? parsed.basePackageRate : Math.max(0, Number(req.body.basePackageRate) || 0);
+
+    const pkgData = {
+      packageName: cleanName,
+      defaultRateText: rateText || (pricingMode === 'PER_KM' && perKmRate > 0 ? `${perKmRate}rs/km` : (basePackageRate > 0 ? String(basePackageRate) : '')),
+      pricingMode,
+      baseHours: parsed.baseHours !== undefined ? parsed.baseHours : Math.max(0, Number(req.body.baseHours) || 0),
+      baseKms: parsed.baseKms !== undefined ? parsed.baseKms : Math.max(0, Number(req.body.baseKms) || 0),
+      basePackageRate,
+      perKmRate,
+      extraHourRate: parsed.extraHourRate !== undefined ? parsed.extraHourRate : Math.max(0, Number(req.body.extraHourRate) || 0),
+      driverAllowance: Math.max(0, Number(req.body.driverAllowance) || 0),
+      nightAllowance: Math.max(0, Number(req.body.nightAllowance) || 0),
+      description: String(description || '').trim(),
+      isDefault: false,
+      status: true,
+      createdBy: req.admin ? (req.admin.username || 'staff') : 'staff',
+      updatedBy: req.admin ? (req.admin.username || 'staff') : 'staff'
+    };
+
+    if (!isDb()) {
+      const dup = mockAggregatorPackages.find(p => p.packageName.toLowerCase() === cleanName.toLowerCase());
+      if (dup) {
+        return res.status(409).json({ success: false, message: `Package "${cleanName}" already exists` });
+      }
+      const created = { _id: 'mock_pkg_' + Date.now(), ...pkgData, createdAt: new Date(), updatedAt: new Date() };
+      mockAggregatorPackages.push(created);
+
+      await logAudit({
+        req,
+        action: 'CREATE_AGGREGATOR_PACKAGE',
+        entityType: 'PACKAGE',
+        entityId: created._id,
+        entityName: created.packageName,
+        summary: `Added booking package "${created.packageName}" (Default rate: ${created.defaultRateText || 'None'})`,
+        details: { packageName: created.packageName, defaultRateText: created.defaultRateText, pricingMode: created.pricingMode }
+      });
+
+      return res.status(201).json({ success: true, message: `Package "${created.packageName}" added successfully`, data: created });
+    }
+
+    await ensureDefaultPackagesSeeded();
+    const existing = await AggregatorPackage.findOne({ packageName: new RegExp(`^${cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
+    if (existing) {
+      return res.status(409).json({ success: false, message: `Package "${cleanName}" already exists` });
+    }
+
+    const created = await AggregatorPackage.create(pkgData);
+    await logAudit({
+      req,
+      action: 'CREATE_AGGREGATOR_PACKAGE',
+      entityType: 'PACKAGE',
+      entityId: created._id,
+      entityName: created.packageName,
+      summary: `Added booking package "${created.packageName}" (Default rate: ${created.defaultRateText || 'None'})`,
+      details: { packageName: created.packageName, defaultRateText: created.defaultRateText, pricingMode: created.pricingMode }
+    });
+
+    res.status(201).json({ success: true, message: `Package "${created.packageName}" added successfully`, data: created });
+  } catch (err) {
+    console.error('Error creating aggregator package:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.put('/packages/:id', protect, async (req, res) => {
+  try {
+    const staffUser = req.admin ? (req.admin.username || 'staff') : 'staff';
+    const body = req.body || {};
+    const tracked = ['packageName', 'defaultRateText', 'pricingMode', 'baseHours', 'baseKms', 'basePackageRate', 'perKmRate', 'extraHourRate', 'description'];
+
+    const applyUpdate = (pkg) => {
+      if (body.packageName !== undefined && String(body.packageName).trim()) {
+        pkg.packageName = String(body.packageName).trim();
+      }
+      if (body.defaultRateText !== undefined) {
+        const rateText = String(body.defaultRateText || '').trim();
+        pkg.defaultRateText = rateText;
+        const parsed = parseFlexibleRateString(rateText);
+        if (parsed) {
+          pkg.pricingMode = parsed.pricingMode;
+          if (parsed.perKmRate !== undefined) pkg.perKmRate = parsed.perKmRate;
+          if (parsed.basePackageRate !== undefined) pkg.basePackageRate = parsed.basePackageRate;
+          if (parsed.pricingMode === 'PER_KM') {
+            pkg.baseHours = body.baseHours !== undefined ? Math.max(0, Number(body.baseHours) || 0) : 0;
+            pkg.baseKms = body.baseKms !== undefined ? Math.max(0, Number(body.baseKms) || 0) : 0;
+            pkg.extraHourRate = body.extraHourRate !== undefined ? Math.max(0, Number(body.extraHourRate) || 0) : 0;
+          }
+        }
+      }
+      if (body.baseHours !== undefined) pkg.baseHours = Math.max(0, Number(body.baseHours) || 0);
+      if (body.baseKms !== undefined) pkg.baseKms = Math.max(0, Number(body.baseKms) || 0);
+      if (body.extraHourRate !== undefined) pkg.extraHourRate = Math.max(0, Number(body.extraHourRate) || 0);
+      if (body.description !== undefined) pkg.description = String(body.description || '').trim();
+      pkg.updatedBy = staffUser;
+    };
+
+    if (!isDb()) {
+      const pkg = mockAggregatorPackages.find(p => String(p._id) === String(req.params.id));
+      if (!pkg) return res.status(404).json({ success: false, message: 'Package not found' });
+
+      if (body.packageName !== undefined && String(body.packageName).trim()) {
+        const cleanName = String(body.packageName).trim();
+        const dup = mockAggregatorPackages.find(p => String(p._id) !== String(req.params.id) && p.packageName.toLowerCase() === cleanName.toLowerCase());
+        if (dup) return res.status(409).json({ success: false, message: `Package "${cleanName}" already exists` });
+      }
+
+      const before = { ...pkg };
+      applyUpdate(pkg);
+      pkg.updatedAt = new Date();
+      const { oldValues, newValues } = diffFields(before, pkg, tracked);
+
+      await logAudit({
+        req,
+        action: 'UPDATE_AGGREGATOR_PACKAGE',
+        entityType: 'PACKAGE',
+        entityId: pkg._id,
+        entityName: pkg.packageName,
+        summary: `Updated package "${pkg.packageName}" (Rate: ${pkg.defaultRateText || 'None'})`,
+        details: { oldValues, newValues }
+      });
+
+      return res.json({ success: true, message: `Package "${pkg.packageName}" updated successfully`, data: pkg });
+    }
+
+    const pkg = await AggregatorPackage.findById(req.params.id);
+    if (!pkg) return res.status(404).json({ success: false, message: 'Package not found' });
+
+    if (body.packageName !== undefined && String(body.packageName).trim()) {
+      const cleanName = String(body.packageName).trim();
+      const dup = await AggregatorPackage.findOne({
+        _id: { $ne: pkg._id },
+        packageName: new RegExp(`^${cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+      });
+      if (dup) return res.status(409).json({ success: false, message: `Package "${cleanName}" already exists` });
+    }
+
+    const before = pkg.toObject();
+    applyUpdate(pkg);
+    await pkg.save();
+    const { oldValues, newValues } = diffFields(before, pkg.toObject(), tracked);
+
+    await logAudit({
+      req,
+      action: 'UPDATE_AGGREGATOR_PACKAGE',
+      entityType: 'PACKAGE',
+      entityId: pkg._id,
+      entityName: pkg.packageName,
+      summary: `Updated package "${pkg.packageName}" (Rate: ${pkg.defaultRateText || 'None'})`,
+      details: { oldValues, newValues }
+    });
+
+    res.json({ success: true, message: `Package "${pkg.packageName}" updated successfully`, data: pkg });
+  } catch (err) {
+    console.error('Error updating aggregator package:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.delete('/packages/:id', protect, async (req, res) => {
+  try {
+    if (!isDb()) {
+      const idx = mockAggregatorPackages.findIndex(p => String(p._id) === String(req.params.id));
+      if (idx === -1) return res.status(404).json({ success: false, message: 'Package not found' });
+      const removed = mockAggregatorPackages.splice(idx, 1)[0];
+      await logAudit({
+        req,
+        action: 'DELETE_AGGREGATOR_PACKAGE',
+        entityType: 'PACKAGE',
+        entityId: removed._id,
+        entityName: removed.packageName,
+        summary: `Deleted saved package "${removed.packageName}"`
+      });
+      return res.json({ success: true, message: 'Package deleted successfully' });
+    }
+
+    const pkg = await AggregatorPackage.findById(req.params.id);
+    if (!pkg) return res.status(404).json({ success: false, message: 'Package not found' });
+    await AggregatorPackage.findByIdAndDelete(req.params.id);
+    await logAudit({
+      req,
+      action: 'DELETE_AGGREGATOR_PACKAGE',
+      entityType: 'PACKAGE',
+      entityId: pkg._id,
+      entityName: pkg.packageName,
+      summary: `Deleted saved package "${pkg.packageName}"`
+    });
+    res.json({ success: true, message: 'Package deleted successfully' });
+  } catch (err) {
+    console.error('Error deleting aggregator package:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 });

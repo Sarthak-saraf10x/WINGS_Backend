@@ -85,7 +85,7 @@ const CompanySchema = new mongoose.Schema({
   gstRate: {
     type: Number,
     required: [true, 'GST rate is required'],
-    default: 5.0
+    default: 18.0
   },
   billingCalculationMode: {
     type: String,

@@ -68,68 +68,146 @@ function normalizeStateCode(code) {
 }
 
 /**
+ * Parse flexible rate text strings like "13rs/km", "₹13/km", "13/km", or "2500"
+ */
+function parseFlexibleRateString(rateStr) {
+  const raw = String(rateStr || '').trim();
+  if (!raw) return null;
+  const cleaned = raw.replace(/,/g, '');
+  const kmMatch = cleaned.match(/(\d+(?:\.\d+)?)\s*(?:rs\.?|inr|₹)?\s*(?:\/|\s*per\s*)\s*km\b/i);
+  if (kmMatch) {
+    return {
+      pricingMode: 'PER_KM',
+      perKmRate: Number(kmMatch[1]),
+      basePackageRate: 0,
+      baseHours: 0,
+      baseKms: 0,
+      extraHourRate: 0
+    };
+  }
+  const numMatch = cleaned.match(/(\d+(?:\.\d+)?)/);
+  if (numMatch) {
+    return {
+      pricingMode: 'FIXED_PLUS_EXTRAS',
+      basePackageRate: Number(numMatch[1])
+    };
+  }
+  return null;
+}
+
+/**
  * Calculate full invoice line items, tax, and totals
  */
 function calculateInvoiceForBooking(booking, company = {}, brokerProfile = {}) {
   const readings = booking.dutyCloseReadings || {};
-  const totalKms = Number(readings.totalKms || 0);
+  const totalKms = (readings.totalKms !== undefined && readings.totalKms !== null && Number(readings.totalKms) > 0)
+    ? Number(readings.totalKms)
+    : (readings.releasingKm && readings.reportingKm
+      ? Math.max(0, Number(readings.releasingKm) - Number(readings.reportingKm))
+      : Number(readings.totalKms || 0));
   const totalHours = Number(readings.totalHours || 0);
   const totalDays = Number(readings.totalDays || 1);
   const sacCode = brokerProfile.sacCode || '996601';
 
-  // Find rate card for vehicle category & package
-  const rateCards = company.rateCards || [];
-  let matchedCard = rateCards.find(rc =>
-    rc.vehicleCategory.toLowerCase() === (booking.vehicleType || '').toLowerCase() &&
-    rc.packageName.toLowerCase() === (booking.packageType || '').toLowerCase()
-  );
+  const vehicleDisplay = booking.vehicleType === 'Bus' && booking.vehicleSeatingCapacity
+    ? `Bus - ${booking.vehicleSeatingCapacity} Seater`
+    : (booking.vehicleType || 'Vehicle');
 
-  // Partial/fallback match
-  if (!matchedCard) {
+  // Find rate card for vehicle category & package (safe against missing category/package strings)
+  const rateCards = Array.isArray(company.rateCards) ? company.rateCards : [];
+  const vehLower = String(booking.vehicleType || '').trim().toLowerCase();
+  const pkgLower = String(booking.packageType || '').trim().toLowerCase();
+  const vehToken = vehLower.split(' ')[0];
+
+  let matchedCard = null;
+  if (vehLower && pkgLower) {
     matchedCard = rateCards.find(rc =>
-      rc.vehicleCategory.toLowerCase().includes((booking.vehicleType || '').toLowerCase().split(' ')[0]) ||
-      (booking.vehicleType || '').toLowerCase().includes(rc.vehicleCategory.toLowerCase().split(' ')[0])
-    ) || rateCards[0];
+      rc && rc.vehicleCategory && rc.packageName &&
+      String(rc.vehicleCategory).toLowerCase() === vehLower &&
+      String(rc.packageName).toLowerCase() === pkgLower
+    ) || null;
   }
 
-  const baseHours = matchedCard ? Number(matchedCard.baseHours || 8) : 8;
-  const baseKms = matchedCard ? Number(matchedCard.baseKms || 80) : 80;
-  const basePackageRate = matchedCard ? Number(matchedCard.basePackageRate || 2200) : 2200;
-  const extraKmRate = matchedCard ? Number(matchedCard.extraKmRate || 18) : 18;
-  const extraHourRate = matchedCard ? Number(matchedCard.extraHourRate || 200) : 200;
-  const cardDriverAllowance = matchedCard ? Number(matchedCard.driverDayAllowance || 300) : 300;
-  const cardNightAllowance = matchedCard ? Number(matchedCard.nightLateAllowance || 250) : 250;
+  const parsedText = parseFlexibleRateString(booking.packageRate);
+
+  // Partial vehicle-category match only (never cross-match an unrelated vehicle like Bus to a Sedan card, or match empty strings)
+  if (!matchedCard && vehToken && rateCards.length > 0 && !parsedText) {
+    const vehMatches = rateCards.filter(rc =>
+      rc && rc.vehicleCategory && (
+        String(rc.vehicleCategory).toLowerCase().includes(vehToken) ||
+        vehLower.includes(String(rc.vehicleCategory).toLowerCase().split(' ')[0])
+      )
+    );
+    if (vehMatches.length > 0 && !pkgLower) {
+      matchedCard = vehMatches[0];
+    }
+  }
+
+  const rawPr = booking.packageRates || {};
+  const switchedPerKmToFixed = rawPr.pricingMode === 'PER_KM' && parsedText && parsedText.pricingMode === 'FIXED_PLUS_EXTRAS';
+  const pr = switchedPerKmToFixed
+    ? { ...rawPr, perKmRate: 0, baseHours: 0, baseKms: 0, extraHourRate: 0, ...parsedText }
+    : { ...rawPr, ...(parsedText || {}) };
+  const hasNum = (v) => v !== null && v !== undefined && v !== '' && !isNaN(Number(v));
+
+  const baseHours = hasNum(pr.baseHours) ? Number(pr.baseHours) : (matchedCard && hasNum(matchedCard.baseHours) ? Number(matchedCard.baseHours) : 0);
+  const baseKms = hasNum(pr.baseKms) ? Number(pr.baseKms) : (matchedCard && hasNum(matchedCard.baseKms) ? Number(matchedCard.baseKms) : 0);
+  const basePackageRate = hasNum(pr.basePackageRate) ? Number(pr.basePackageRate) : (matchedCard && hasNum(matchedCard.basePackageRate) ? Number(matchedCard.basePackageRate) : 0);
+  const extraKmRate = hasNum(pr.perKmRate) ? Number(pr.perKmRate) : (matchedCard && hasNum(matchedCard.extraKmRate) ? Number(matchedCard.extraKmRate) : 0);
+  const extraHourRate = hasNum(pr.extraHourRate) ? Number(pr.extraHourRate) : (matchedCard && hasNum(matchedCard.extraHourRate) ? Number(matchedCard.extraHourRate) : 0);
+  const pricingMode = pr.pricingMode || (basePackageRate === 0 && extraKmRate > 0 ? 'PER_KM' : 'FIXED_PLUS_EXTRAS');
+  const cardDriverAllowance = hasNum(pr.driverAllowance)
+    ? Number(pr.driverAllowance)
+    : (parsedText && parsedText.pricingMode === 'PER_KM' ? 0 : (matchedCard && hasNum(matchedCard.driverDayAllowance) ? Number(matchedCard.driverDayAllowance) : 0));
+  const cardNightAllowance = hasNum(pr.nightAllowance)
+    ? Number(pr.nightAllowance)
+    : (parsedText && parsedText.pricingMode === 'PER_KM' ? 0 : (matchedCard && hasNum(matchedCard.nightLateAllowance) ? Number(matchedCard.nightLateAllowance) : 0));
 
   const lineItems = [];
 
-  // 1. Base Package
-  const pkgDesc = `Package: ${booking.vehicleType || 'Vehicle'} (${booking.packageType || '8 Hrs / 80 Km'})`;
-  lineItems.push({
-    description: pkgDesc,
-    hsn: sacCode,
-    qty: 1,
-    rate: basePackageRate,
-    amount: basePackageRate
-  });
+  if (pricingMode === 'PER_KM') {
+    if (totalKms > 0 && extraKmRate > 0) {
+      const distAmount = totalKms * extraKmRate;
+      lineItems.push({
+        description: `Distance Charge (${vehicleDisplay} - ${booking.packageType || 'Per KM'}): ${totalKms} Km @ ₹${extraKmRate.toFixed(2)}/km`,
+        hsn: sacCode,
+        qty: totalKms,
+        rate: extraKmRate,
+        amount: distAmount
+      });
+    }
+  } else {
+    // 1. Base Package
+    if (basePackageRate > 0) {
+      const pkgDesc = `Package: ${vehicleDisplay} (${booking.packageType || '8 Hrs / 80 Km'}${booking.packageRate ? ` - ${booking.packageRate}` : ''})`;
+      lineItems.push({
+        description: pkgDesc,
+        hsn: sacCode,
+        qty: 1,
+        rate: basePackageRate,
+        amount: basePackageRate
+      });
+    }
 
-  // 2. Extra KMs
-  const extraKms = Math.max(0, totalKms - baseKms);
-  if (extraKms > 0) {
-    const extraKmAmount = extraKms * extraKmRate;
-    lineItems.push({
-      description: `Extra KMs: ${extraKms} Km @ ₹${extraKmRate.toFixed(2)}/km`,
-      hsn: sacCode,
-      qty: extraKms,
-      rate: extraKmRate,
-      amount: extraKmAmount
-    });
+    // 2. Extra KMs
+    const extraKms = Math.max(0, totalKms - baseKms);
+    if (extraKms > 0 && extraKmRate > 0) {
+      const extraKmAmount = extraKms * extraKmRate;
+      lineItems.push({
+        description: `Extra KMs: ${extraKms} Km @ ₹${extraKmRate.toFixed(2)}/km`,
+        hsn: sacCode,
+        qty: extraKms,
+        rate: extraKmRate,
+        amount: extraKmAmount
+      });
+    }
   }
 
   // 3. Extra Hours
   const rawExtraHours = Math.max(0, totalHours - baseHours);
   const roundingRule = company.extraHourRoundingRule || 'ROUND_60_MIN';
   const billableExtraHours = computeBillableExtraHours(rawExtraHours, roundingRule);
-  if (billableExtraHours > 0) {
+  if (billableExtraHours > 0 && extraHourRate > 0) {
     const extraHourAmount = billableExtraHours * extraHourRate;
     const ruleLabel = roundingRule === 'ROUND_60_MIN' ? 'Round 60M' : roundingRule === 'ROUND_30_MIN' ? 'Round 30M' : 'Exact';
     lineItems.push({
@@ -141,15 +219,16 @@ function calculateInvoiceForBooking(booking, company = {}, brokerProfile = {}) {
     });
   }
 
-  // 4. Driver Day Allowance
-  const enteredAllowance = Number(readings.driverAllowance);
-  const driverAllowanceRate = !isNaN(enteredAllowance) && enteredAllowance > 0 ? enteredAllowance : cardDriverAllowance;
+  // 4. Driver Day Allowance (respect explicit 0 entered/left on duty close & billing readings)
+  const hasEnteredAllowance = hasNum(readings.driverAllowance);
+  const driverAllowanceRate = hasEnteredAllowance ? Number(readings.driverAllowance) : cardDriverAllowance;
   if (driverAllowanceRate > 0) {
-    const allowanceTotal = driverAllowanceRate * totalDays;
+    const allowanceDays = Math.max(1, totalDays);
+    const allowanceTotal = driverAllowanceRate * allowanceDays;
     lineItems.push({
-      description: `Driver Day Allowance (${totalDays} day${totalDays > 1 ? 's' : ''})`,
+      description: `Driver Day Allowance (${allowanceDays} day${allowanceDays > 1 ? 's' : ''})`,
       hsn: sacCode,
-      qty: totalDays,
+      qty: allowanceDays,
       rate: driverAllowanceRate,
       amount: allowanceTotal
     });
@@ -222,25 +301,16 @@ function calculateInvoiceForBooking(booking, company = {}, brokerProfile = {}) {
   // Calculate Taxable Subtotal
   const taxableAmount = lineItems.reduce((acc, item) => acc + item.amount, 0);
 
-  // Same state (CGST+SGST) vs Inter-State (IGST)
-  const brokerState = normalizeStateCode(brokerProfile.stateCode || '27-MH');
-  const clientState = normalizeStateCode(company.stateCode || '27-MH');
-  const isSameState = !brokerState || !clientState || brokerState === clientState;
-
-  const gstRate = Number(company.gstRate !== undefined ? company.gstRate : 5.0);
-  let cgstRate = 0, cgstAmount = 0;
-  let sgstRate = 0, sgstAmount = 0;
-  let igstRate = 0, igstAmount = 0;
-
-  if (isSameState) {
-    cgstRate = gstRate / 2;
-    sgstRate = gstRate / 2;
-    cgstAmount = Math.round((taxableAmount * (cgstRate / 100)) * 100) / 100;
-    sgstAmount = Math.round((taxableAmount * (sgstRate / 100)) * 100) / 100;
-  } else {
-    igstRate = gstRate;
-    igstAmount = Math.round((taxableAmount * (igstRate / 100)) * 100) / 100;
-  }
+  // Take GST rate from Client Company (default 18% when unset); apply single GST line without CGST/SGST split
+  const rawGst = company && company.gstRate !== undefined && company.gstRate !== null && company.gstRate !== ''
+    ? Number(company.gstRate)
+    : 18;
+  const gstRate = !isNaN(rawGst) && rawGst >= 0 ? rawGst : 18;
+  const isSameState = false;
+  const cgstRate = 0, cgstAmount = 0;
+  const sgstRate = 0, sgstAmount = 0;
+  const igstRate = gstRate;
+  const igstAmount = Math.round((taxableAmount * (igstRate / 100)) * 100) / 100;
 
   const rawGrandTotal = taxableAmount + cgstAmount + sgstAmount + igstAmount + tollParkingNonTaxable;
   const grandTotal = Math.round(rawGrandTotal); // Round to nearest rupee
@@ -271,5 +341,6 @@ function calculateInvoiceForBooking(booking, company = {}, brokerProfile = {}) {
 module.exports = {
   numberToWords,
   computeBillableExtraHours,
+  parseFlexibleRateString,
   calculateInvoiceForBooking
 };

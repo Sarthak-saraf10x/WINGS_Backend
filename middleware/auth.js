@@ -30,6 +30,7 @@ const protect = async (req, res, next) => {
           req.admin = { _id: 'mock_admin_id', id: 'mock_admin_id', username: 'admin', role: 'ADMIN', status: true };
           return next();
         }
+        return res.status(401).json({ success: false, message: 'Session expired while database is offline. Please log in again.' });
       }
 
       // Find user in database (excluding password)

@@ -21,8 +21,10 @@ const aggregatorRoutes = require('./routes/aggregatorRoutes');
 
 const app = express();
 
-// Database Connection
-connectDB();
+// Database Connection (run initial cron/review seed once initial connect attempt settles)
+connectDB().finally(() => {
+  initCronJobs();
+});
 
 // Middleware
 app.use(cors({
@@ -83,10 +85,7 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Start cron job services
-initCronJobs();
-
-// Start Server
+// Start Server (cron jobs start once DB connection attempt settles)
 const PORT = process.env.PORT || 5000;
 const server = app.listen(PORT, () => {
   console.log(`🚀 Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);

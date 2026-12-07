@@ -330,19 +330,19 @@ const bookingSameState = {
 const invSame = sandbox.calculateInvoiceForBookingClient(bookingSameState);
 // Invoice Number Parity: EXACT SAME as Duty Slip / Booking No
 assert.strictEqual(invSame.invoiceNo, '73420', 'Invoice number MUST match duty slip / booking number exactly');
-assert.strictEqual(invSame.isSameState, true, 'Intra-state booking must be marked isSameState: true');
-assert.strictEqual(invSame.cgstRate, 2.5, 'Intra-state must charge 2.5% CGST');
-assert.strictEqual(invSame.sgstRate, 2.5, 'Intra-state must charge 2.5% SGST');
-assert.strictEqual(invSame.igstRate, 0, 'Intra-state must charge 0% IGST');
+assert.strictEqual(invSame.isSameState, false, 'Invoice must use IGST only (no CGST/SGST split)');
+assert.strictEqual(invSame.cgstRate, 0, 'CGST rate must be 0');
+assert.strictEqual(invSame.sgstRate, 0, 'SGST rate must be 0');
+assert.strictEqual(invSame.igstRate, 18, 'Invoice must charge 18% IGST');
 // Base: 2150, Extra Km: 765, Extra Hr: 570, DA: 250, Fuel: 75.25, Toll/Park: 240
 // Taxable: 2150 + 765 + 570 + 250 + 75.25 + 240 = 4050.25
 assert.strictEqual(invSame.taxableAmount, 4050.25, 'Taxable amount calculation matches rate card');
-// CGST 2.5% of 4050.25 = 101.26, SGST = 101.26, Grand Total = 4050.25 + 202.52 = 4252.77 -> rounded 4253
-assert.strictEqual(invSame.grandTotal, 4253, 'Grand total rounded to nearest rupee must be 4253');
-assert(invSame.amountInWords.includes('Four Thousand Two Hundred Fifty Three'), 'Amount in words must correctly state Rs 4,253');
-console.log('✔ Test 3.1: Intra-state same-number invoice generated (same number: 73420, CGST+SGST, rounded to ₹4,253).');
+// IGST 18% of 4050.25 = 729.05, Grand Total = 4050.25 + 729.05 = 4779.30 -> rounded 4779
+assert.strictEqual(invSame.grandTotal, 4779, 'Grand total rounded to nearest rupee must be 4779');
+assert(invSame.amountInWords.includes('Four Thousand Seven Hundred Seventy Nine'), 'Amount in words must correctly state Rs 4,779');
+console.log('✔ Test 3.1: Same-number invoice generated with 18% IGST (no CGST/SGST, rounded to ₹4,779).');
 
-// Test Inter-State IGST Calculation (Wipro Karnataka Corporate in Pune)
+// Test Inter-State IGST 18% Calculation (Wipro Karnataka Corporate in Pune)
 const bookingInterState = {
     _id: 'bk_calc_2',
     bookingNo: '73429',
@@ -366,14 +366,14 @@ const bookingInterState = {
 
 const invInter = sandbox.calculateInvoiceForBookingClient(bookingInterState);
 assert.strictEqual(invInter.invoiceNo, '73429', 'Invoice number MUST match duty slip / booking number');
-assert.strictEqual(invInter.isSameState, false, 'Inter-state booking must be marked isSameState: false');
-assert.strictEqual(invInter.cgstRate, 0, 'Inter-state must have 0% CGST');
-assert.strictEqual(invInter.sgstRate, 0, 'Inter-state must have 0% SGST');
-assert.strictEqual(invInter.igstRate, 5.0, 'Inter-state must charge 5.0% IGST');
-// Base: 2800, DA: 300 = Taxable: 3100. IGST 5% of 3100 = 155. Grand Total = 3255
-assert.strictEqual(invInter.taxableAmount, 3100, 'Inter-state taxable amount matches rate card');
-assert.strictEqual(invInter.grandTotal, 3255, 'Inter-state grand total rounded to nearest rupee must be 3255');
-console.log('✔ Test 3.2: Inter-state same-number invoice generated (same number: 73429, IGST 5%, ₹3,255).');
+assert.strictEqual(invInter.isSameState, false, 'Invoice must use IGST only');
+assert.strictEqual(invInter.cgstRate, 0, 'Must have 0% CGST');
+assert.strictEqual(invInter.sgstRate, 0, 'Must have 0% SGST');
+assert.strictEqual(invInter.igstRate, 18, 'Must charge 18% IGST');
+// Base: 2800, DA: 300 = Taxable: 3100. IGST 18% of 3100 = 558. Grand Total = 3658
+assert.strictEqual(invInter.taxableAmount, 3100, 'Taxable amount matches rate card');
+assert.strictEqual(invInter.grandTotal, 3658, 'Grand total rounded to nearest rupee must be 3658');
+console.log('✔ Test 3.2: Same-number invoice generated with 18% IGST (73429, ₹3,658).');
 
 // =========================================================================
 // 4. Test Payment Recording Workflow

@@ -126,10 +126,29 @@ const AggregatorBookingSchema = new mongoose.Schema({
     trim: true,
     default: ''
   },
+  vehicleSeatingCapacity: {
+    type: Number,
+    default: null
+  },
   packageType: {
     type: String,
     trim: true,
     default: ''
+  },
+  packageRate: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  packageRates: {
+    pricingMode: { type: String, enum: ['FIXED_PLUS_EXTRAS', 'PER_KM', ''], default: '' },
+    basePackageRate: { type: Number, default: null },
+    baseHours: { type: Number, default: null },
+    baseKms: { type: Number, default: null },
+    perKmRate: { type: Number, default: null },
+    extraHourRate: { type: Number, default: null },
+    driverAllowance: { type: Number, default: null },
+    nightAllowance: { type: Number, default: null }
   },
   destination: {
     type: String,
@@ -183,6 +202,11 @@ const AggregatorBookingSchema = new mongoose.Schema({
     default: ''
   },
   vendorPackage: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  vendorRate: {
     type: String,
     trim: true,
     default: ''
@@ -293,6 +317,7 @@ const AggregatorBookingSchema = new mongoose.Schema({
     invoiceNo: { type: String, default: '' },
     invoiceDate: { type: Date, default: null },
     dueDate: { type: Date, default: null },
+    invoiceStatus: { type: String, enum: ['ACTIVE', 'VOIDED_REVERTED', ''], default: '' },
     lineItems: [{
       description: String,
       hsn: String,
@@ -301,17 +326,29 @@ const AggregatorBookingSchema = new mongoose.Schema({
       amount: Number
     }],
     taxableAmount: { type: Number, default: 0 },
-    isSameState: { type: Boolean, default: true },
-    cgstRate: { type: Number, default: 2.5 },
+    isSameState: { type: Boolean, default: false },
+    cgstRate: { type: Number, default: 0 },
     cgstAmount: { type: Number, default: 0 },
-    sgstRate: { type: Number, default: 2.5 },
+    sgstRate: { type: Number, default: 0 },
     sgstAmount: { type: Number, default: 0 },
-    igstRate: { type: Number, default: 0 },
+    igstRate: { type: Number, default: 18 },
     igstAmount: { type: Number, default: 0 },
     tollParkingNonTaxable: { type: Number, default: 0 },
     grandTotal: { type: Number, default: 0 },
     amountInWords: { type: String, default: '' }
   },
+  voidedInvoices: [{
+    invoiceNo: String,
+    invoiceDate: Date,
+    taxableAmount: Number,
+    grandTotal: Number,
+    invoiceStatus: { type: String, default: 'VOIDED_REVERTED' },
+    voidedAt: Date,
+    voidedBy: String,
+    voidedByRole: String,
+    voidReason: String,
+    lineItems: [mongoose.Schema.Types.Mixed]
+  }],
 
   // Payment Tracking & Status
   isPaid: {
@@ -330,6 +367,78 @@ const AggregatorBookingSchema = new mongoose.Schema({
     amount: { type: Number, default: 0 },
     notes: { type: String, default: '' }
   },
+
+  // Revert & Mistakes Accountability Trail
+  revert_count: {
+    type: Number,
+    default: 0
+  },
+  has_been_reverted: {
+    type: Boolean,
+    default: false
+  },
+  lastRevertReason: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  lastRevertedBy: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  lastRevertedByRole: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  lastRevertedAt: {
+    type: Date,
+    default: null
+  },
+  createdByRole: {
+    type: String,
+    trim: true,
+    default: 'ADMIN'
+  },
+  slipClosedBy: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  slipClosedAt: {
+    type: Date,
+    default: null
+  },
+  slipClosedInitialTotals: {
+    totalKms: { type: Number, default: 0 },
+    totalHours: { type: Number, default: 0 },
+    taxableAmount: { type: Number, default: 0 },
+    grandTotal: { type: Number, default: 0 }
+  },
+  revertHistory: [{
+    revertNumber: Number,
+    revertedFromStage: String,
+    revertedBy: String,
+    revertedByRole: String,
+    revertedAt: Date,
+    revertReason: String,
+    previousReadings: mongoose.Schema.Types.Mixed,
+    previousRateSnapshot: mongoose.Schema.Types.Mixed,
+    previousInvoiceTotal: Number,
+    postRevertEdits: [{
+      field: String,
+      label: String,
+      oldValue: mongoose.Schema.Types.Mixed,
+      newValue: mongoose.Schema.Types.Mixed,
+      changedBy: String,
+      changedByRole: String,
+      changedAt: Date
+    }],
+    reClosedBy: String,
+    reClosedAt: Date,
+    reClosedInvoiceTotal: Number
+  }],
 
   // Audit
   createdBy: {

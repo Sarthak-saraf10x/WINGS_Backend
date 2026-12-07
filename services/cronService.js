@@ -1,5 +1,6 @@
 const cron = require('node-cron');
 const axios = require('axios');
+const mongoose = require('mongoose');
 const Review = require('../models/Review');
 
 const DEFAULT_MOCK_REVIEWS = [
@@ -64,6 +65,11 @@ const DEFAULT_MOCK_REVIEWS = [
  * If Places API is not configured, seeds local database with high-quality mock reviews.
  */
 const fetchGoogleReviews = async () => {
+  if (mongoose.connection.readyState !== 1) {
+    console.log('ℹ️ Database is offline. Skipping Google reviews sync/seeding (using mock fallback).');
+    return;
+  }
+
   console.log('🔄 Checking Google Places API for updated reviews...');
   
   const apiKey = process.env.GOOGLE_PLACES_API_KEY;

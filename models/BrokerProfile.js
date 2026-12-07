@@ -5,19 +5,19 @@ const BrokerProfileSchema = new mongoose.Schema({
     type: String,
     required: [true, 'Company Legal Name is required'],
     trim: true,
-    default: 'Red Cars India Pvt. Ltd.'
+    default: 'Wings Tours & Travels'
   },
   address: {
     type: String,
     required: [true, 'Address is required'],
     trim: true,
-    default: 'Office No. 402, Business Bay, Pune-Bangalore Highway, Pune'
+    default: 'Plot no 61A Priti CoOp housing society nara road nagpur 440030'
   },
   city: {
     type: String,
     required: [true, 'City is required'],
     trim: true,
-    default: 'Pune'
+    default: 'Nagpur'
   },
   state: {
     type: String,
@@ -29,20 +29,19 @@ const BrokerProfileSchema = new mongoose.Schema({
     type: String,
     required: [true, 'State Code is required'],
     trim: true,
-    default: '27-MH'
+    default: '27-Maharashtra'
   },
   phone: {
     type: String,
     required: [true, 'Phone / Helpline is required'],
     trim: true,
-    default: '+91 98220 12345'
+    default: '8855052083'
   },
   email: {
     type: String,
     required: [true, 'Email is required'],
     trim: true,
-    lowercase: true,
-    default: 'billing@redcarsindia.com'
+    default: 'Wingstoursandtravelss@gmail.com'
   },
   gstin: {
     type: String,
@@ -80,7 +79,7 @@ const BrokerProfileSchema = new mongoose.Schema({
     type: String,
     required: [true, 'Account Name / Payable To is required'],
     trim: true,
-    default: 'Red Cars India Pvt. Ltd.'
+    default: 'Wings Tours & Travels'
   },
   accountNumber: {
     type: String,
@@ -98,13 +97,13 @@ const BrokerProfileSchema = new mongoose.Schema({
   branchName: {
     type: String,
     trim: true,
-    default: 'Kothrud Branch, Pune'
+    default: 'Nagpur Branch'
   },
   jurisdictionCity: {
     type: String,
     required: [true, 'Jurisdiction City is required'],
     trim: true,
-    default: 'Pune'
+    default: 'Nagpur'
   },
   invoicePrefix: {
     type: String,
